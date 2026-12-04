@@ -1,0 +1,269 @@
+name: daily-sync
+
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+    inputs:
+      force_override:
+        description: "Accept the snapshot even when the anomaly quarantine trips"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  actions: write
+  issues: write
+
+concurrency:
+  group: daily-sync
+  cancel-in-progress: false
+
+env:
+  OPENROUTER_FEED: https://openrouter.ai/api/v1/models
+  LITELLM_FEED: https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json
+  PREVIOUS_PATH: data/previous_snapshot.json
+  LATEST_PATH: data/latest_snapshot.json
+  CANDIDATE_PATH: data/latest_snapshot.candidate.json
+  MAX_FEED_BYTES: "16000000"
+  FEED_TIMEOUT_S: "30.0"
+  ALERT_THRESHOLD: "3"
+  ALERT_LABEL: dead-mans-switch
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Install Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install the package
+        run: python -m pip install --no-deps .
+
+      - name: Resolve the run clock
+        id: clock
+        run: |
+          set -euo pipefail
+          echo "as_of_date=$(date -u +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
+          echo "snapshot_id=live-$(date -u +%Y%m%dT%H%M%SZ)" >> "$GITHUB_OUTPUT"
+
+      - name: Run the dual-source sync
+        id: sync
+        env:
+          FORCE_OVERRIDE: ${{ inputs.force_override == true }}
+          AS_OF_DATE: ${{ steps.clock.outputs.as_of_date }}
+          SNAPSHOT_ID: ${{ steps.clock.outputs.snapshot_id }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json
+          import os
+          import sys
+          import urllib.error
+          from pathlib import Path
+
+          from llmcostledger import sdk, sources
+          from llmcostledger.errors import CostLedgerError, QuarantineTrippedError
+          from llmcostledger.io_guard import fetch_bounded_bytes
+
+          max_bytes = int(os.environ["MAX_FEED_BYTES"])
+          timeout_s = float(os.environ["FEED_TIMEOUT_S"])
+          headers = {"User-Agent": "llmcostledger-daily-sync"}
+          previous_path = Path(os.environ["PREVIOUS_PATH"])
+          candidate_path = Path(os.environ["CANDIDATE_PATH"])
+          force = os.environ.get("FORCE_OVERRIDE", "").strip().lower() == "true"
+
+          def record(lines):
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as handle:
+                  handle.write("\n".join(lines) + "\n")
+
+          try:
+              openrouter_payload = json.loads(
+                  fetch_bounded_bytes(os.environ["OPENROUTER_FEED"], max_bytes, timeout_s, headers)
+              )
+              litellm_payload = json.loads(
+                  fetch_bounded_bytes(os.environ["LITELLM_FEED"], max_bytes, timeout_s, headers)
+              )
+              previous = sdk.load_snapshot_file(previous_path) if previous_path.exists() else None
+              result = sources.sync_sources(
+                  previous,
+                  openrouter_payload,
+                  litellm_payload,
+                  as_of_date=os.environ["AS_OF_DATE"],
+                  snapshot_id=os.environ["SNAPSHOT_ID"],
+                  output_path=candidate_path,
+                  force_override=force,
+              )
+          except QuarantineTrippedError as exc:
+              record(["### Daily sync blocked by the quarantine", "", f"- {exc}", "", f"- force_override: {force}"])
+              print(f"quarantine blocked the sync: {exc}", file=sys.stderr)
+              raise SystemExit(1)
+          except (CostLedgerError, urllib.error.HTTPError, json.JSONDecodeError) as exc:
+              record(["### Daily sync failed", "", f"- {type(exc).__name__}: {exc}"])
+              print(f"sync failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+              raise SystemExit(1)
+
+          changed = previous is None or previous.snapshot_id != result.snapshot.snapshot_id or (
+              sdk.snapshot_digest(previous) != sdk.snapshot_digest(result.snapshot)
+          )
+          record(
+              [
+                  "### Daily sync result",
+                  "",
+                  f"- snapshot: `{result.snapshot.snapshot_id}` (as of {result.snapshot.as_of_date})",
+                  f"- models: {len(result.snapshot.models)}",
+                  f"- quarantine allowed: {result.decision.allowed}",
+                  f"- force_override: {force}",
+                  f"- changes: {len(result.diff.price_changes) + len(result.diff.structural_changes)}",
+                  f"- changed against previous snapshot: {changed}",
+              ]
+          )
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
+              handle.write(f"changed={'true' if changed else 'false'}\n")
+          print(f"snapshot {result.snapshot.snapshot_id}: {len(result.snapshot.models)} models")
+          PY
+
+      - name: Verify the candidate snapshot
+        if: steps.sync.outcome == 'success'
+        run: python -m llmcostledger.cli verify --snapshot data/latest_snapshot.candidate.json
+
+      - name: Rotate the snapshot files
+        if: steps.sync.outputs.changed == 'true'
+        run: |
+          set -euo pipefail
+          if [ -f data/latest_snapshot.json ]; then
+            cp data/latest_snapshot.json data/previous_snapshot.json
+          fi
+          cp data/latest_snapshot.candidate.json data/latest_snapshot.json
+          ls -l data
+
+      - name: Commit the accepted snapshot
+        if: steps.sync.outputs.changed == 'true'
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data
+          if git diff --cached --quiet; then
+            echo "no snapshot change to commit"
+            exit 0
+          fi
+          git commit -m "data: accept synced snapshot for run ${GITHUB_RUN_ID}"
+          git push origin HEAD:main
+
+      - name: Dispatch the Pages deploy
+        if: steps.sync.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run deploy_pages.yml --ref main
+
+      - name: Dead-Man's Switch
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          JOB_STATUS: ${{ job.status }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json
+          import os
+          import sys
+          import urllib.error
+          import urllib.request
+
+          API = "https://api.github.com"
+          REPO = os.environ["GITHUB_REPOSITORY"]
+          WORKFLOW = "daily_sync.yml"
+          LABEL = os.environ["ALERT_LABEL"]
+          THRESHOLD = int(os.environ["ALERT_THRESHOLD"])
+          FAILURES = {"failure", "timed_out", "startup_failure"}
+          MAX_BYTES = 1_000_000
+          TIMEOUT_S = 20.0
+
+          def api(method, path, payload=None):
+              data = None if payload is None else json.dumps(payload).encode("utf-8")
+              request = urllib.request.Request(
+                  API + path,
+                  data=data,
+                  method=method,
+                  headers={
+                      "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+                      "Accept": "application/vnd.github+json",
+                      "User-Agent": "llmcostledger-dead-mans-switch",
+                      "Content-Type": "application/json",
+                  },
+              )
+              with urllib.request.urlopen(request, timeout=TIMEOUT_S) as response:
+                  body = response.read(MAX_BYTES + 1)
+              if len(body) > MAX_BYTES:
+                  raise RuntimeError(f"response from {path} exceeded {MAX_BYTES} bytes")
+              return json.loads(body) if body else {}
+
+          status = os.environ.get("JOB_STATUS", "").strip().lower()
+          failed_now = status == "failure"
+
+          runs = api(
+              "GET",
+              f"/repos/{REPO}/actions/workflows/{WORKFLOW}/runs"
+              f"?per_page=30&branch=main&exclude_pull_requests=true",
+          )["workflow_runs"]
+          streak = 0
+          for run in runs:
+              if str(run.get("id")) == os.environ["RUN_ID"]:
+                  continue
+              conclusion = run.get("conclusion")
+              if conclusion is None:
+                  continue
+              if conclusion in FAILURES:
+                  streak += 1
+              else:
+                  break
+          if failed_now:
+              streak += 1
+
+          print(f"job status: {status or 'unknown'}, consecutive failures: {streak}")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as handle:
+              handle.write(f"\n### Dead-Man's Switch\n\n- job status: {status or 'unknown'}\n- consecutive failures: {streak}\n- alert threshold: {THRESHOLD}\n")
+
+          open_issues = api("GET", f"/repos/{REPO}/issues?state=open&labels={LABEL}&per_page=10")
+          open_issues = [issue for issue in open_issues if "pull_request" not in issue]
+
+          if failed_now and streak >= THRESHOLD:
+              title = f"Dead-Man's Switch: daily sync failed {streak} times in a row"
+              body = (
+                  f"The `daily-sync` workflow has failed {streak} consecutive runs.\n\n"
+                  f"- latest run: {os.environ['RUN_URL']}\n"
+                  f"- threshold: {THRESHOLD}\n\n"
+                  "Investigate the run log, then re-run with `force_override` only when the "
+                  "price change is real. This issue closes automatically after a passing run.\n"
+              )
+              if open_issues:
+                  api("POST", f"/repos/{REPO}/issues/{open_issues[0]['number']}/comments", {"body": body})
+                  print(f"commented on alert issue #{open_issues[0]['number']}")
+              else:
+                  created = api(
+                      "POST",
+                      f"/repos/{REPO}/issues",
+                      {"title": title, "body": body, "labels": [LABEL]},
+                  )
+                  print(f"opened alert issue #{created['number']}")
+          elif not failed_now and open_issues:
+              for issue in open_issues:
+                  api(
+                      "PATCH",
+                      f"/repos/{REPO}/issues/{issue['number']}",
+                      {"state": "closed", "state_reason": "completed"},
+                  )
+                  print(f"closed alert issue #{issue['number']} after a passing run")
+          else:
+              print("no dead-man's switch action required")
+          PY

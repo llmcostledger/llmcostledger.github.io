@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "llmcostledger"
+version = "0.1.0"
+description = "LLM cost ledger: deterministic pricing, VRAM and self-host break-even engine with version-tolerant schema normalization"
+license = { text = "MIT" }
+authors = [{ name = "Redul Hasan" }]
+requires-python = ">=3.11"
+dependencies = []
+
+[project.urls]
+Homepage = "https://llmcostledger.github.io"
+Repository = "https://github.com/llmcostledger/llmcostledger.github.io"
+
+[project.scripts]
+llmcostledger = "llmcostledger.cli:main"
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0", "ruff>=0.4"]
+hf = ["pyarrow>=15.0"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+llmcostledger = ["data/*.json"]

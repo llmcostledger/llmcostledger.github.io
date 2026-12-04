@@ -1,0 +1,194 @@
+{
+  "as_of_date": "2025-06-01",
+  "snapshot_id": "seed-2025-06-01",
+  "models": [
+    {
+      "aliases": [
+        "gpt-4o"
+      ],
+      "cache_read_cost_per_million_usd": 1.25,
+      "canonical_slug": "openai/gpt-4o",
+      "display_name": "GPT-4o",
+      "input_cost_per_million_usd": 2.5,
+      "max_input_tokens": 128000,
+      "max_output_tokens": 16384,
+      "output_cost_per_million_usd": 10.0,
+      "provider": "OpenAI",
+      "source": "litellm"
+    },
+    {
+      "aliases": [
+        "gpt-4o-mini"
+      ],
+      "cache_read_cost_per_million_usd": 0.075,
+      "canonical_slug": "openai/gpt-4o-mini",
+      "display_name": "GPT-4o mini",
+      "input_cost_per_million_usd": 0.15,
+      "max_input_tokens": 128000,
+      "max_output_tokens": 16384,
+      "output_cost_per_million_usd": 0.6,
+      "provider": "OpenAI",
+      "source": "litellm"
+    },
+    {
+      "aliases": [
+        "claude-3-5-sonnet",
+        "claude-3.5-sonnet"
+      ],
+      "cache_read_cost_per_million_usd": 0.3,
+      "canonical_slug": "anthropic/claude-3-5-sonnet",
+      "display_name": "Claude 3.5 Sonnet",
+      "input_cost_per_million_usd": 3.0,
+      "max_input_tokens": 200000,
+      "max_output_tokens": 8192,
+      "output_cost_per_million_usd": 15.0,
+      "provider": "Anthropic",
+      "source": "litellm"
+    },
+    {
+      "aliases": [
+        "claude-3-haiku",
+        "claude-3.5-haiku"
+      ],
+      "cache_read_cost_per_million_usd": 0.03,
+      "canonical_slug": "anthropic/claude-3-haiku",
+      "display_name": "Claude 3 Haiku",
+      "input_cost_per_million_usd": 0.25,
+      "max_input_tokens": 200000,
+      "max_output_tokens": 4096,
+      "output_cost_per_million_usd": 1.25,
+      "provider": "Anthropic",
+      "source": "litellm"
+    },
+    {
+      "aliases": [
+        "gemini-1.5-pro"
+      ],
+      "cache_read_cost_per_million_usd": null,
+      "canonical_slug": "google/gemini-1.5-pro",
+      "display_name": "Gemini 1.5 Pro",
+      "input_cost_per_million_usd": 1.25,
+      "max_input_tokens": 2097152,
+      "max_output_tokens": 8192,
+      "output_cost_per_million_usd": 5.0,
+      "provider": "Google",
+      "source": "litellm"
+    },
+    {
+      "aliases": [
+        "gemini-1.5-flash"
+      ],
+      "cache_read_cost_per_million_usd": null,
+      "canonical_slug": "google/gemini-1.5-flash",
+      "display_name": "Gemini 1.5 Flash",
+      "input_cost_per_million_usd": 0.075,
+      "max_input_tokens": 1048576,
+      "max_output_tokens": 8192,
+      "output_cost_per_million_usd": 0.3,
+      "provider": "Google",
+      "source": "litellm"
+    },
+    {
+      "aliases": [
+        "llama-3.3-70b",
+        "llama-3.3-70b-instruct"
+      ],
+      "cache_read_cost_per_million_usd": 0.2,
+      "canonical_slug": "meta/llama-3.3-70b-instruct",
+      "display_name": "Llama 3.3 70B Instruct",
+      "input_cost_per_million_usd": 0.59,
+      "max_input_tokens": 131072,
+      "max_output_tokens": 4096,
+      "output_cost_per_million_usd": 0.79,
+      "provider": "Meta",
+      "source": "litellm"
+    },
+    {
+      "aliases": [
+        "llama-3.1-8b",
+        "llama-3.1-8b-instruct"
+      ],
+      "cache_read_cost_per_million_usd": null,
+      "canonical_slug": "meta/llama-3.1-8b-instruct",
+      "display_name": "Llama 3.1 8B Instruct",
+      "input_cost_per_million_usd": 0.05,
+      "max_input_tokens": 131072,
+      "max_output_tokens": 4096,
+      "output_cost_per_million_usd": 0.08,
+      "provider": "Meta",
+      "source": "litellm"
+    },
+    {
+      "aliases": [
+        "mistral-large"
+      ],
+      "cache_read_cost_per_million_usd": null,
+      "canonical_slug": "mistral/mistral-large",
+      "display_name": "Mistral Large",
+      "input_cost_per_million_usd": 2.0,
+      "max_input_tokens": 131072,
+      "max_output_tokens": 8192,
+      "output_cost_per_million_usd": 6.0,
+      "provider": "Mistral",
+      "source": "openrouter"
+    },
+    {
+      "aliases": [
+        "mistral-small"
+      ],
+      "cache_read_cost_per_million_usd": null,
+      "canonical_slug": "mistral/mistral-small",
+      "display_name": "Mistral Small",
+      "input_cost_per_million_usd": 0.2,
+      "max_input_tokens": 131072,
+      "max_output_tokens": 8192,
+      "output_cost_per_million_usd": 0.6,
+      "provider": "Mistral",
+      "source": "openrouter"
+    },
+    {
+      "aliases": [
+        "qwen2.5-72b",
+        "qwen-2.5-72b"
+      ],
+      "cache_read_cost_per_million_usd": null,
+      "canonical_slug": "qwen/qwen2.5-72b-instruct",
+      "display_name": "Qwen2.5 72B Instruct",
+      "input_cost_per_million_usd": 0.35,
+      "max_input_tokens": 32768,
+      "max_output_tokens": 8192,
+      "output_cost_per_million_usd": 0.4,
+      "provider": "Qwen",
+      "source": "openrouter"
+    },
+    {
+      "aliases": [
+        "qwen2.5-7b",
+        "qwen-7b"
+      ],
+      "cache_read_cost_per_million_usd": null,
+      "canonical_slug": "qwen/qwen2.5-7b-instruct",
+      "display_name": "Qwen2.5 7B Instruct",
+      "input_cost_per_million_usd": 0.04,
+      "max_input_tokens": 32768,
+      "max_output_tokens": 8192,
+      "output_cost_per_million_usd": 0.1,
+      "provider": "Qwen",
+      "source": "openrouter"
+    },
+    {
+      "aliases": [
+        "deepseek-chat"
+      ],
+      "cache_read_cost_per_million_usd": 0.07,
+      "canonical_slug": "deepseek/deepseek-chat",
+      "display_name": "DeepSeek Chat",
+      "input_cost_per_million_usd": 0.27,
+      "max_input_tokens": 65536,
+      "max_output_tokens": 8192,
+      "output_cost_per_million_usd": 1.1,
+      "provider": "DeepSeek",
+      "source": "openrouter"
+    }
+  ]
+}

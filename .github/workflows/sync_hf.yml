@@ -1,0 +1,85 @@
+name: sync-hf
+
+on:
+  schedule:
+    - cron: "43 7 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-hf
+  cancel-in-progress: false
+
+env:
+  DATASET_ID: llmcostledger/llm-pricing-snapshot
+
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Install Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install the package
+        run: python -m pip install --no-deps .
+
+      - name: Export the dataset
+        id: export
+        run: |
+          set -euo pipefail
+          args=(--output hf_dataset --dataset-id "$DATASET_ID" --json)
+          if [ -f data/latest_snapshot.json ]; then
+            args+=(--snapshot data/latest_snapshot.json)
+          fi
+          python -m llmcostledger.hf_export "${args[@]}" | tee export_summary.json
+          ls -l hf_dataset
+
+      - name: Upload the dataset when a Hugging Face token is configured
+        id: upload
+        continue-on-error: true
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${HF_TOKEN:-}" ]; then
+            echo "HF_TOKEN is not configured; export only." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          python -m pip install "huggingface_hub>=0.24,<1"
+          python - <<'PY'
+          import os
+
+          from huggingface_hub import HfApi
+
+          repo_id = os.environ["DATASET_ID"]
+          api = HfApi(token=os.environ["HF_TOKEN"])
+          api.create_repo(repo_id=repo_id, repo_type="dataset", exist_ok=True)
+          commit = api.upload_folder(
+              folder_path="hf_dataset",
+              repo_id=repo_id,
+              repo_type="dataset",
+              commit_message=f"sync snapshot from workflow run {os.environ['GITHUB_RUN_ID']}",
+          )
+          print(f"uploaded {commit.num_files if hasattr(commit, 'num_files') else 'dataset'} to {repo_id}")
+          PY
+
+      - name: Record the outcome
+        if: always()
+        run: |
+          {
+            echo "### Hugging Face dataset sync"
+            echo ""
+            echo "- export step: ${{ steps.export.outcome }}"
+            echo "- upload step: ${{ steps.upload.outcome }}"
+            echo "- this workflow is non-blocking; a failure here does not stop the daily sync or the Pages deploy"
+          } >> "$GITHUB_STEP_SUMMARY"

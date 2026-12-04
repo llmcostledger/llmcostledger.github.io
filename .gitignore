@@ -1,0 +1,17 @@
+# private documents — never publish
+STUDY_BRIEF.md
+cv_bullets.md
+
+# build artifacts
+build/
+dist/
+*.egg-info/
+__pycache__/
+.pytest_cache/
+.pytest_tmp/
+_site/
+
+# local state and secrets
+.env
+PROGRESS_STATE.json
+FLYWHEEL_ROADMAP.json

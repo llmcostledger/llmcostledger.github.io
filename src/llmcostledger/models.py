@@ -1,0 +1,86 @@
+"""Frozen data models shared across the ledger."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Literal
+
+
+@dataclass(frozen=True)
+class ModelSpec:
+    """A normalized model record from either source."""
+
+    canonical_slug: str
+    display_name: str
+    provider: str
+    source: Literal["openrouter", "litellm"]
+    input_cost_per_million_usd: float | None
+    output_cost_per_million_usd: float | None
+    cache_read_cost_per_million_usd: float | None
+    max_input_tokens: int | None
+    max_output_tokens: int | None
+    aliases: tuple[str, ...] = field(default_factory=tuple)
+
+
+@dataclass(frozen=True)
+class PriceChange:
+    """A detected price movement for one model between two snapshots."""
+
+    canonical_slug: str
+    field: str
+    old_value: float
+    new_value: float
+    change_ratio: float
+
+
+@dataclass(frozen=True)
+class DailySnapshot:
+    """An immutable snapshot of the ledger as of an explicit date."""
+
+    as_of_date: str
+    snapshot_id: str
+    models: tuple[ModelSpec, ...]
+
+
+@dataclass(frozen=True)
+class QuarantineReport:
+    """Why a sync run was quarantined."""
+
+    reason: str
+    metric: str
+    observed: float
+    threshold: float
+    snapshot_id: str
+
+
+@dataclass(frozen=True)
+class VramEstimate:
+    """VRAM requirement estimate for an open-weight model."""
+
+    canonical_slug: str
+    quantization: Literal["fp16", "int8", "int4"]
+    weight_gib: float
+    kv_cache_gib: float
+    activation_gib: float
+    total_gib: float
+
+
+@dataclass(frozen=True)
+class BreakEvenResult:
+    """GPU rental vs API break-even result."""
+
+    canonical_slug: str
+    daily_token_volume: float
+    daily_gpu_cost_usd: float
+    daily_api_cost_usd: float
+    break_even_daily_tokens: float
+
+
+@dataclass(frozen=True)
+class OpenWeightProfile:
+    """Open-weight metadata for a model."""
+
+    canonical_slug: str
+    parameter_count_billions: float
+    open_weights: bool
+    license: str | None = None
