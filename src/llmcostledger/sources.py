@@ -23,10 +23,11 @@ from typing import Any
 
 from .canonical import canonical_dumpb
 from .diff_engine import LedgerDiff, diff_snapshots
-from .errors import SchemaValidationError, SyncError
+from .errors import EntrySkipped, SchemaValidationError, SyncError
 from .io_guard import atomic_write_bytes
 from .models import DailySnapshot, ModelSpec
 from .normalizer import (
+    is_schema_documentation_entry,
     normalize_litellm_entry,
     normalize_openrouter_entry,
     resolve_alias_collisions,
@@ -44,6 +45,15 @@ _DATE_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
 @dataclass(frozen=True)
+class SkippedEntry:
+    """One source record skipped during parsing, with the reason."""
+
+    source: str
+    identifier: str
+    reason: str
+
+
+@dataclass(frozen=True)
 class SyncResult:
     """One accepted sync run."""
 
@@ -51,6 +61,7 @@ class SyncResult:
     decision: QuarantineDecision
     diff: LedgerDiff
     written_path: str | None
+    skipped: tuple[SkippedEntry, ...] = ()
 
 
 def _require_mapping(value: object, name: str) -> Mapping[str, Any]:
@@ -59,10 +70,14 @@ def _require_mapping(value: object, name: str) -> Mapping[str, Any]:
     return value
 
 
-def parse_openrouter_feed(payload: object) -> list[ModelSpec]:
+def parse_openrouter_feed(
+    payload: object, skipped: list[SkippedEntry] | None = None
+) -> list[ModelSpec]:
     """Parse an OpenRouter /api/v1/models payload into normalized specs.
 
     Both the wrapped form {"data": [...]} and a bare list are accepted.
+    Routing sentinel entries (negative prices) are skipped; when ``skipped``
+    is given, each skip is recorded there with its reason.
     """
     if isinstance(payload, Mapping):
         if "data" not in payload:
@@ -88,13 +103,29 @@ def parse_openrouter_feed(payload: object) -> list[ModelSpec]:
             )
         try:
             specs.append(normalize_openrouter_entry(entry))
+        except EntrySkipped as exc:
+            if skipped is not None:
+                identifier = entry.get("id")
+                skipped.append(
+                    SkippedEntry(
+                        source="openrouter",
+                        identifier=identifier if isinstance(identifier, str) else f"#{index}",
+                        reason=str(exc),
+                    )
+                )
         except SchemaValidationError as exc:
             raise SyncError(f"openrouter entry {index}: {exc}") from exc
     return specs
 
 
-def parse_litellm_feed(payload: object) -> list[ModelSpec]:
-    """Parse a LiteLLM model_prices_and_context_window.json payload into specs."""
+def parse_litellm_feed(
+    payload: object, skipped: list[SkippedEntry] | None = None
+) -> list[ModelSpec]:
+    """Parse a LiteLLM model_prices_and_context_window.json payload into specs.
+
+    Schema documentation entries (the `sample_spec` template and its kin) are
+    skipped; when ``skipped`` is given, each skip is recorded with its reason.
+    """
     mapping = _require_mapping(payload, "litellm payload")
     specs: list[ModelSpec] = []
     for identifier, entry in mapping.items():
@@ -105,6 +136,16 @@ def parse_litellm_feed(payload: object) -> list[ModelSpec]:
                 f"litellm entry {identifier!r} must be an object, "
                 f"got {type(entry).__name__}"
             )
+        if is_schema_documentation_entry(identifier, entry):
+            if skipped is not None:
+                skipped.append(
+                    SkippedEntry(
+                        source="litellm",
+                        identifier=identifier,
+                        reason="schema documentation entry, not a model record",
+                    )
+                )
+            continue
         try:
             specs.append(normalize_litellm_entry(identifier, entry))
         except SchemaValidationError as exc:
@@ -148,20 +189,38 @@ def build_snapshot(
     snapshot_id: str,
 ) -> DailySnapshot:
     """Parse both feeds, merge them, and freeze the result as one snapshot."""
+    snapshot, _skipped = _build_snapshot(
+        openrouter_payload,
+        litellm_payload,
+        as_of_date=as_of_date,
+        snapshot_id=snapshot_id,
+    )
+    return snapshot
+
+
+def _build_snapshot(
+    openrouter_payload: object,
+    litellm_payload: object,
+    *,
+    as_of_date: str,
+    snapshot_id: str,
+) -> tuple[DailySnapshot, tuple[SkippedEntry, ...]]:
     _validate_as_of_date(as_of_date)
     if not isinstance(snapshot_id, str) or not snapshot_id:
         raise SyncError(f"snapshot_id must be a non-empty string, got {snapshot_id!r}")
+    skipped: list[SkippedEntry] = []
     merged = merge_sources(
-        parse_openrouter_feed(openrouter_payload),
-        parse_litellm_feed(litellm_payload),
+        parse_openrouter_feed(openrouter_payload, skipped),
+        parse_litellm_feed(litellm_payload, skipped),
     )
     if not merged:
         raise SyncError("merged feed is empty; refusing to build a snapshot")
-    return DailySnapshot(
+    snapshot = DailySnapshot(
         as_of_date=as_of_date,
         snapshot_id=snapshot_id,
         models=tuple(merged),
     )
+    return snapshot, tuple(skipped)
 
 
 def snapshot_to_dict(snapshot: DailySnapshot) -> dict[str, Any]:
@@ -302,7 +361,7 @@ def sync_sources(
     """
     if previous is not None and not isinstance(previous, DailySnapshot):
         raise SyncError(f"previous must be a DailySnapshot, got {type(previous).__name__}")
-    candidate = build_snapshot(
+    candidate, skipped = _build_snapshot(
         openrouter_payload,
         litellm_payload,
         as_of_date=as_of_date,
@@ -326,12 +385,14 @@ def sync_sources(
         decision=decision,
         diff=diff,
         written_path=written_path,
+        skipped=skipped,
     )
 
 
 __all__ = [
     "PRECEDENCE",
     "SOURCES",
+    "SkippedEntry",
     "SyncResult",
     "build_snapshot",
     "merge_sources",

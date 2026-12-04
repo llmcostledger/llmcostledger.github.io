@@ -255,7 +255,10 @@ def test_calculator_break_even_verdict_flips_with_gpu_rate() -> None:
         daily_token_volume=1e9,
         config=config,
     )
-    assert result.daily_gpu_cost_usd == pytest.approx(0.24)
+    # int4 weights plus the KV cache exceed 24 GiB, so the comparison rents
+    # the smallest fitting count: 2 GPUs at $0.01/h held 24 h/day.
+    assert result.gpu_count == 2
+    assert result.daily_gpu_cost_usd == pytest.approx(0.48)
     assert result.self_host_cheaper is True
 
 
@@ -525,17 +528,16 @@ def test_build_site_is_idempotent_and_leaves_no_temp_files(tmp_path: Path) -> No
 
 
 def test_render_failure_writes_nothing(tmp_path: Path) -> None:
-    collision = DailySnapshot(
+    unsafe = DailySnapshot(
         "2026-12-03",
         "sid",
         (
-            ModelSpec("a/b", "One", "P", "openrouter", 1.0, 1.0, None, 1024, 128),
-            ModelSpec("a-b", "Two", "P", "openrouter", 2.0, 2.0, None, 1024, 128),
+            ModelSpec("a/../b", "One", "P", "openrouter", 1.0, 1.0, None, 1024, 128),
         ),
     )
     root = tmp_path / "out"
-    with pytest.raises(SiteBuildError, match="path segment"):
-        site_builder.build_site(collision, _config(), root)
+    with pytest.raises(SiteBuildError, match="parent path"):
+        site_builder.build_site(unsafe, _config(), root)
     assert not root.exists()
 
 
@@ -612,7 +614,7 @@ def test_build_from_snapshots_populates_changelog(tmp_path: Path) -> None:
     assert "qwen/qwen2.5-7b-instruct" in feed
 
 
-def test_slugs_that_collide_are_rejected() -> None:
+def test_slugs_that_collide_are_disambiguated() -> None:
     one = ModelSpec(
         "a/b", "One", "P", "openrouter", 1.0, 1.0, None, 1024, 128
     )
@@ -620,8 +622,54 @@ def test_slugs_that_collide_are_rejected() -> None:
         "a-b", "Two", "P", "openrouter", 2.0, 2.0, None, 1024, 128
     )
     snapshot = DailySnapshot("2026-12-03", "sid", (one, two))
-    with pytest.raises(SiteBuildError, match="path segment"):
-        site_builder.model_segments(snapshot)
+    segments = site_builder.model_segments(snapshot)
+    assert segments["a-b"] == "a-b"
+    assert segments["a/b"] != "a-b"
+    assert segments["a/b"].startswith("a-b-")
+    assert len(set(segments.values())) == 2
+    # the mapping is deterministic across calls
+    assert site_builder.model_segments(snapshot) == segments
+
+
+def test_bedrock_mantle_slug_collision_builds_a_site(tmp_path: Path) -> None:
+    one = ModelSpec(
+        "bedrock-mantle/anthropic.claude-fable-5",
+        "Claude Fable 5 (mantle)",
+        "P",
+        "litellm",
+        1.0,
+        2.0,
+        None,
+        200000,
+        8192,
+    )
+    two = ModelSpec(
+        "bedrock/mantle/anthropic.claude-fable-5",
+        "Claude Fable 5 (bedrock)",
+        "P",
+        "litellm",
+        1.0,
+        2.0,
+        None,
+        200000,
+        8192,
+    )
+    snapshot = DailySnapshot("2026-12-03", "sid", (one, two))
+    segments = site_builder.model_segments(snapshot)
+    assert segments["bedrock-mantle/anthropic.claude-fable-5"] == (
+        "bedrock-mantle-anthropic.claude-fable-5"
+    )
+    other = segments["bedrock/mantle/anthropic.claude-fable-5"]
+    assert other.startswith("bedrock-mantle-anthropic.claude-fable-5-")
+    root = tmp_path / "out"
+    written = site_builder.build_site(snapshot, _config(), root)
+    assert f"models/{segments['bedrock-mantle/anthropic.claude-fable-5']}.html" in written
+    assert f"models/{other}.html" in written
+    latest = json.loads((root / "api/v1/latest.json").read_text(encoding="utf-8"))
+    by_slug = {record["canonical_slug"]: record for record in latest["models"]}
+    assert by_slug["bedrock/mantle/anthropic.claude-fable-5"]["urls"]["json"].endswith(
+        f"/models/{other}.json"
+    )
 
 
 def test_config_rejects_insecure_or_inconsistent_values() -> None:
@@ -827,3 +875,91 @@ def test_calculator_renders_the_simulation_failure_it_skipped(
     assert f"simulation refused for {target}" in page
     assert "Choose a model with a declared price." not in page
     assert "<strong>Qwen2.5 7B Instruct</strong>: simulation refused" in page
+
+
+# ---------------------------------------------------------------------------
+# Calculator verdict regressions: closed weights, VRAM overflow, short params
+# ---------------------------------------------------------------------------
+
+GPT4O = ModelSpec(
+    canonical_slug="openai/gpt-4o",
+    display_name="GPT-4o",
+    provider="OpenAI",
+    source="litellm",
+    input_cost_per_million_usd=2.5,
+    output_cost_per_million_usd=10.0,
+    cache_read_cost_per_million_usd=1.25,
+    max_input_tokens=128000,
+    max_output_tokens=16384,
+)
+
+
+def test_simulator_closed_weight_model_has_no_self_host_verdict() -> None:
+    snapshot = _snapshot((GPT4O, QWEN))
+    config = _config()
+    result = site_builder.simulate(
+        snapshot,
+        "openai/gpt-4o",
+        quantization="fp16",
+        context_tokens=8192,
+        gpu_id="rtx-4090",
+        daily_token_volume=1e9,
+        config=config,
+    )
+    assert result.fits is None
+    assert result.self_host_cheaper is None
+    assert result.daily_gpu_cost_usd is None
+    assert result.break_even_daily_tokens is None
+    assert result.note is not None and "API-only" in result.note
+    page = site_builder.render_calculator_page(
+        snapshot, config, query="?model=openai/gpt-4o&volume=1000000000"
+    )
+    verdict = re.search(r'id="out-verdict"[^>]*>([^<]*)<', page)
+    assert verdict is not None
+    assert "API-only" in verdict.group(1)
+    assert "cheaper" not in verdict.group(1)
+
+
+def test_simulator_vram_overflow_prices_multiple_gpus() -> None:
+    snapshot = _snapshot()
+    config = _config()
+    result = site_builder.simulate(
+        snapshot,
+        "meta/llama-3.3-70b-instruct",
+        quantization="fp16",
+        context_tokens=8192,
+        gpu_id="rtx-4090",
+        daily_token_volume=1e6,
+        config=config,
+    )
+    assert result.total_vram_gib == pytest.approx(134.13, abs=0.5)
+    assert result.fits is False
+    assert result.gpu_count == 6
+    # six RTX 4090 at $0.35/h held 24 h/day, not one
+    assert result.daily_gpu_cost_usd == pytest.approx(6 * 0.35 * 24.0)
+    page = site_builder.render_calculator_page(
+        snapshot,
+        config,
+        query="?model=meta/llama-3.3-70b-instruct&quant=fp16&ctx=8192&gpu=rtx-4090",
+    )
+    assert "Does not fit on 1 x RTX 4090" in page
+    assert "requires at least 6 x RTX 4090" in page
+
+
+def test_calculator_query_resolves_short_model_suffix() -> None:
+    snapshot = _snapshot((GPT4O, QWEN))
+    config = _config()
+    parsed = site_builder.parse_simulator_query("?model=gpt-4o", snapshot, config=config)
+    assert parsed.model_slug == "openai/gpt-4o"
+    page = site_builder.render_calculator_page(snapshot, config, query="?model=gpt-4o")
+    assert '<option value="openai/gpt-4o" selected>' in page
+
+
+def test_calculator_context_input_step_accepts_default_8192() -> None:
+    page = site_builder.render_calculator_page(_snapshot(), _config())
+    assert 'id="sim-ctx" name="ctx" type="number" min="1" step="1"' in page
+    assert 'step="1024"' not in page
+    # 8192 is valid under min=1 step=1, and the script carries the fixes
+    assert "resolveModel" in page
+    assert "API-only: no published architecture profile" in page
+    assert "requires at least" in page

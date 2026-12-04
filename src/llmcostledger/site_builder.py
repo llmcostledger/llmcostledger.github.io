@@ -16,6 +16,7 @@ therefore leaves the output directory untouched instead of half-written.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -296,7 +297,16 @@ def absolute_url(config: SiteBuildConfig, path: str) -> str:
 
 
 def model_segments(snapshot: DailySnapshot) -> dict[str, str]:
-    """Map every canonical slug onto a unique, safe file-name segment."""
+    """Map every canonical slug onto a unique, safe file-name segment.
+
+    Distinct canonical slugs can sanitize to the same segment (for example
+    ``bedrock-mantle/anthropic.claude-fable-5`` and
+    ``bedrock/mantle/anthropic.claude-fable-5``). Collisions are resolved
+    deterministically: the first slug in sorted order keeps the plain
+    segment, later ones gain a short SHA-256 suffix of their canonical slug,
+    extended until unique. Every consumer reads segments from this mapping,
+    so pages, JSON records and badges stay consistent.
+    """
     segments: dict[str, str] = {}
     taken: dict[str, str] = {}
     for spec in _sorted_specs(snapshot):
@@ -305,10 +315,18 @@ def model_segments(snapshot: DailySnapshot) -> dict[str, str]:
         except BadgeError as exc:
             raise SiteBuildError(str(exc)) from exc
         if segment in taken:
-            raise SiteBuildError(
-                f"slugs {taken[segment]!r} and {spec.canonical_slug!r} both map to "
-                f"the path segment {segment!r}; rename one model upstream"
-            )
+            digest = hashlib.sha256(spec.canonical_slug.encode("utf-8")).hexdigest()
+            base = segment
+            width = 8
+            segment = f"{base}-{digest[:width]}"
+            while segment in taken:
+                width += 8
+                if width > len(digest):
+                    raise SiteBuildError(
+                        f"cannot disambiguate slug {spec.canonical_slug!r} "
+                        f"from {taken[base]!r}"
+                    )
+                segment = f"{base}-{digest[:width]}"
         taken[segment] = spec.canonical_slug
         segments[spec.canonical_slug] = segment
     return segments
@@ -319,6 +337,30 @@ def _find_spec(snapshot: DailySnapshot, canonical_slug: str) -> ModelSpec:
         if spec.canonical_slug == canonical_slug:
             return spec
     raise SimulatorQueryError(f"unknown model {canonical_slug!r}")
+
+
+def _resolve_query_spec(snapshot: DailySnapshot, raw: str) -> ModelSpec:
+    """Resolve a ``?model=`` value to one spec.
+
+    Accepts the canonical slug, a declared alias, or a short form that is
+    the unique model whose slug ends with ``/<value>`` (so ``gpt-4o``
+    resolves to ``openai/gpt-4o``). Anything else is an unknown model.
+    """
+    for spec in snapshot.models:
+        if spec.canonical_slug == raw:
+            return spec
+    folded = raw.casefold()
+    for spec in snapshot.models:
+        if folded in {alias.casefold() for alias in spec.aliases}:
+            return spec
+    suffix_matches = [
+        spec
+        for spec in snapshot.models
+        if spec.canonical_slug.casefold().endswith("/" + folded)
+    ]
+    if len(suffix_matches) == 1:
+        return suffix_matches[0]
+    raise SimulatorQueryError(f"unknown model {raw!r}")
 
 
 def _find_gpu(config: SiteBuildConfig, gpu_id: str) -> GpuOption:
@@ -378,6 +420,7 @@ class SimulatorResult:
     daily_api_cost_usd: float | None
     break_even_daily_tokens: float | None
     self_host_cheaper: bool | None
+    gpu_count: int = 1
     note: str | None = None
 
 
@@ -406,10 +449,11 @@ def simulate(
 
     Cost and break-even delegate to :mod:`pricing` and :mod:`breakeven`; VRAM
     delegates to :mod:`vram`. A model without a declared architecture profile
-    still gets cost and break-even, with the memory fields left as ``None``
-    rather than filled with a guess. A model with a zero API price cannot have
-    a finite break-even volume; that is recorded in ``note`` instead of being
-    hidden.
+    is treated as API-only: the memory fields stay ``None`` and no GPU-side
+    cost or self-hosting verdict is produced. A model that needs more VRAM
+    than one GPU offers is priced on the smallest whole GPU count that holds
+    it. A model with a zero API price cannot have a finite break-even volume;
+    that is recorded in ``note`` instead of being hidden.
     """
     snapshot = _require_snapshot(snapshot, "snapshot")
     config = _require_config(config)
@@ -478,15 +522,28 @@ def simulate(
         total_gib = estimate.total_gib
         fits = vram.fits_on_gpu(estimate, float(gpu.vram_gib))
 
+    # A model that does not fit on one GPU needs several: the honest
+    # comparison rents the smallest whole number of GPUs that holds it.
+    gpu_count = 1
+    if total_gib is not None and float(gpu.vram_gib) > 0:
+        gpu_count = max(1, math.ceil(total_gib / float(gpu.vram_gib)))
+
     note: str | None = None
     daily_gpu: float | None = None
     daily_api: float | None = None
     break_even_tokens: float | None = None
     self_host_cheaper: bool | None = None
+    offer = gpu.to_offer()
+    if gpu_count > 1:
+        offer = breakeven.GpuRentalOffer(
+            name=f"{gpu_count} x {offer.name}",
+            hourly_usd=offer.hourly_usd * gpu_count,
+            vram_gib=offer.vram_gib * gpu_count,
+        )
     try:
         economics = breakeven.break_even(
             spec,
-            gpu.to_offer(),
+            offer,
             daily_token_volume=volume,
             input_token_share=defaults.input_token_share,
             cache_hit_rate=defaults.cache_hit_rate,
@@ -500,6 +557,19 @@ def simulate(
         daily_api = economics.daily_api_cost_usd
         break_even_tokens = economics.break_even_daily_tokens
         self_host_cheaper = breakeven.is_self_host_cheaper(economics)
+
+    if profile is None:
+        # No declared architecture means the weights are not published
+        # (closed API-only models): there is no self-hosting scenario to
+        # price, so the GPU side of the comparison is withdrawn entirely
+        # rather than answered with a one-GPU guess.
+        daily_gpu = None
+        break_even_tokens = None
+        self_host_cheaper = None
+        note = (
+            "no published architecture profile; this model is API-only, so "
+            "no self-hosting break-even is computed"
+        )
 
     return SimulatorResult(
         canonical_slug=spec.canonical_slug,
@@ -520,6 +590,7 @@ def simulate(
         daily_api_cost_usd=daily_api,
         break_even_daily_tokens=break_even_tokens,
         self_host_cheaper=self_host_cheaper,
+        gpu_count=gpu_count,
         note=note,
     )
 
@@ -556,7 +627,7 @@ def parse_simulator_query(
 
     raw_model = parsed.get("model", [""])[0].strip()
     model_slug = raw_model or _default_model_slug(snapshot, config)
-    spec = _find_spec(snapshot, model_slug)
+    spec = _resolve_query_spec(snapshot, model_slug)
     if not has_api_price(spec):
         raise SimulatorQueryError(
             f"model {spec.canonical_slug!r} has no declared input and output price"
@@ -1125,7 +1196,7 @@ def render_latest_api(
         "endpoints": {
             "latest": f"{API_ROOT}/latest.json",
             "snapshot": f"{API_ROOT}/snapshots/{snapshot.snapshot_id}.json",
-            "model_template": f"{API_ROOT}/models/{'{slug}'}.json",
+            "model_template": f"{API_ROOT}/models/{'{file_slug}'}.json",
             "feed": "/feed.xml",
             "sitemap": "/sitemap.xml",
         },
@@ -1230,7 +1301,8 @@ def render_changelog_page(
         )
     body = (
         '<section class="hero">'
-        f'<p class="eyebrow">snapshot {escape(snapshot.snapshot_id)}</p>'
+        f'<p class="eyebrow" id="{escape(snapshot.snapshot_id)}">'
+        f"snapshot {escape(snapshot.snapshot_id)}</p>"
         "<h1>Changelog</h1>"
         f'<p class="lede">{escape(count_note)} Each row is a field that moved between '
         "the previous accepted snapshot and this one.</p>"
@@ -1408,22 +1480,32 @@ def render_calculator_page(
             )
         )
         if result.fits is None:
-            fit_text = "No published architecture profile for this model."
+            fit_text = (
+                "No published architecture profile for this model; "
+                "it is available through the hosted API only."
+            )
             fit_class = "status"
         elif result.fits:
             fit_text = f"Fits in {gpu.name} ({gpu.vram_gib:g} GiB)."
             fit_class = "status good"
         else:
             fit_text = (
-                f"Needs {result.total_vram_gib - gpu.vram_gib:.2f} GiB more than "
-                f"{gpu.name}."
+                f"Does not fit on 1 x {gpu.name} ({gpu.vram_gib:g} GiB): needs "
+                f"{result.total_vram_gib:.2f} GiB, so it requires at least "
+                f"{result.gpu_count} x {gpu.name}."
             )
             fit_class = "status bad"
         if result.self_host_cheaper is None:
             verdict_text = result.note or "Break-even unavailable."
             verdict_class = "status"
         elif result.self_host_cheaper:
-            verdict_text = "Self-hosting is cheaper at this volume."
+            if result.gpu_count > 1:
+                verdict_text = (
+                    f"Self-hosting on {result.gpu_count} x {gpu.name} is cheaper "
+                    "at this volume."
+                )
+            else:
+                verdict_text = "Self-hosting is cheaper at this volume."
             verdict_class = "status good"
         else:
             verdict_text = "The hosted API is cheaper at this volume."
@@ -1522,7 +1604,7 @@ def render_calculator_page(
         + _select("model", "Model", model_options, parsed.model_slug)
         + _select("quant", "Weights", quant_options, parsed.quantization)
         + '<div class="field"><label for="sim-ctx">Context tokens</label>'
-        f'<input id="sim-ctx" name="ctx" type="number" min="1" step="1024" '
+        f'<input id="sim-ctx" name="ctx" type="number" min="1" step="1" '
         f'value="{parsed.context_tokens}"></div>'
         + _select("gpu", "GPU", gpu_options, parsed.gpu_id)
         + '<div class="field"><label for="sim-volume">Daily tokens</label>'

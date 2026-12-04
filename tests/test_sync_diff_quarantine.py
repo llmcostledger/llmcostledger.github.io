@@ -785,3 +785,120 @@ def test_urllib_transport_propagates_byte_cap(monkeypatch):
             max_bytes=1024,
             timeout_s=1.0,
         )
+
+
+# ---------------------------------------------------------------------------
+# Live-feed regressions: string prices, routing sentinels, sample_spec
+# ---------------------------------------------------------------------------
+
+
+def test_openrouter_string_prices_parse() -> None:
+    payload = {
+        "data": [
+            {
+                "id": "vendor/string-priced",
+                "name": "String Priced",
+                "pricing": {
+                    "prompt": "0.000003",
+                    "completion": "0.000015",
+                    "input_cache_read": "0.0000015",
+                },
+                "context_length": 128000,
+            }
+        ]
+    }
+    specs = parse_openrouter_feed(payload)
+    assert len(specs) == 1
+    assert specs[0].input_cost_per_million_usd == pytest.approx(3.0)
+    assert specs[0].output_cost_per_million_usd == pytest.approx(15.0)
+    assert specs[0].cache_read_cost_per_million_usd == pytest.approx(1.5)
+
+
+def test_openrouter_negative_price_sentinel_is_skipped() -> None:
+    payload = {
+        "data": [
+            {
+                "id": "openrouter/auto",
+                "name": "Auto Router",
+                "pricing": {"prompt": "-1", "completion": "-1"},
+                "context_length": 128000,
+            },
+            {
+                "id": "vendor/real-model",
+                "name": "Real Model",
+                "pricing": {"prompt": "0.000003", "completion": "0.000015"},
+                "context_length": 64000,
+            },
+        ]
+    }
+    skipped: list = []
+    specs = parse_openrouter_feed(payload, skipped)
+    assert [spec.canonical_slug for spec in specs] == ["vendor/real-model"]
+    assert len(skipped) == 1
+    assert skipped[0].source == "openrouter"
+    assert skipped[0].identifier == "openrouter/auto"
+    assert "sentinel" in skipped[0].reason
+
+
+def test_litellm_sample_spec_is_skipped() -> None:
+    payload = {
+        "sample_spec": {
+            "max_input_tokens": "max input tokens, if the provider specifies it",
+            "max_output_tokens": "max output tokens, if the provider specifies it",
+            "input_cost_per_token": 0.0,
+            "output_cost_per_token": 0.0,
+        },
+        "gpt-4o": {
+            "max_input_tokens": 128000,
+            "max_output_tokens": 16384,
+            "input_cost_per_token": 2.5e-6,
+            "output_cost_per_token": 10e-6,
+        },
+    }
+    skipped: list = []
+    specs = parse_litellm_feed(payload, skipped)
+    assert [spec.canonical_slug for spec in specs] == ["gpt-4o"]
+    assert len(skipped) == 1
+    assert skipped[0].source == "litellm"
+    assert skipped[0].identifier == "sample_spec"
+
+
+def test_sync_result_records_skipped_entries() -> None:
+    openrouter_payload = {
+        "data": [
+            {
+                "id": "openrouter/auto",
+                "name": "Auto Router",
+                "pricing": {"prompt": "-1", "completion": "-1"},
+                "context_length": 128000,
+            },
+            {
+                "id": "vendor/real-model",
+                "name": "Real Model",
+                "pricing": {"prompt": "0.000003", "completion": "0.000015"},
+                "context_length": 64000,
+            },
+        ]
+    }
+    litellm_payload = {
+        "sample_spec": {
+            "max_input_tokens": "max input tokens, if the provider specifies it",
+        },
+        "vendor/real-model": {
+            "max_input_tokens": 64000,
+            "input_cost_per_token": 3e-6,
+            "output_cost_per_token": 15e-6,
+        },
+    }
+    result = sync_sources(
+        None,
+        openrouter_payload,
+        litellm_payload,
+        as_of_date="2026-12-04",
+        snapshot_id="skip-check",
+    )
+    assert len(result.snapshot.models) == 1
+    assert {(entry.source, entry.identifier) for entry in result.skipped} == {
+        ("openrouter", "openrouter/auto"),
+        ("litellm", "sample_spec"),
+    }

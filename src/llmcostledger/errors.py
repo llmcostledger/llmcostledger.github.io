@@ -13,6 +13,14 @@ class SchemaValidationError(CostLedgerError):
     """Raised when a source record fails schema validation."""
 
 
+class EntrySkipped(SchemaValidationError):
+    """Raised when a source entry is a known non-model record to skip.
+
+    Routing sentinels and schema documentation entries are not corrupt data:
+    parsers catch this, record the skip with its reason, and continue.
+    """
+
+
 class BoundedIOError(CostLedgerError):
     """Raised when a read or HTTP response exceeds the declared byte cap."""
 

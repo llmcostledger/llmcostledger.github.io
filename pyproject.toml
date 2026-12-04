@@ -6,6 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "llmcostledger"
 version = "0.1.0"
 description = "LLM cost ledger: deterministic pricing, VRAM and self-host break-even engine with version-tolerant schema normalization"
+readme = "README.md"
 license = { text = "MIT" }
 authors = [{ name = "Redul Hasan" }]
 requires-python = ">=3.11"

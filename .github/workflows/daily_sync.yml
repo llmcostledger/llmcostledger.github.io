@@ -76,7 +76,7 @@ jobs:
           max_bytes = int(os.environ["MAX_FEED_BYTES"])
           timeout_s = float(os.environ["FEED_TIMEOUT_S"])
           headers = {"User-Agent": "llmcostledger-daily-sync"}
-          previous_path = Path(os.environ["PREVIOUS_PATH"])
+          latest_path = Path(os.environ["LATEST_PATH"])
           candidate_path = Path(os.environ["CANDIDATE_PATH"])
           force = os.environ.get("FORCE_OVERRIDE", "").strip().lower() == "true"
 
@@ -91,7 +91,10 @@ jobs:
               litellm_payload = json.loads(
                   fetch_bounded_bytes(os.environ["LITELLM_FEED"], max_bytes, timeout_s, headers)
               )
-              previous = sdk.load_snapshot_file(previous_path) if previous_path.exists() else None
+              # The baseline is the CURRENT active snapshot: quarantine and
+              # the diff compare the candidate against what is live now, not
+              # against the lagging previous snapshot kept for the site.
+              previous = sdk.load_snapshot_file(latest_path) if latest_path.exists() else None
               result = sources.sync_sources(
                   previous,
                   openrouter_payload,
@@ -110,9 +113,10 @@ jobs:
               print(f"sync failed: {type(exc).__name__}: {exc}", file=sys.stderr)
               raise SystemExit(1)
 
-          changed = previous is None or previous.snapshot_id != result.snapshot.snapshot_id or (
-              sdk.snapshot_digest(previous) != sdk.snapshot_digest(result.snapshot)
-          )
+          # Change detection compares tracked model content only (the diff
+          # ignores snapshot id and run timestamps), so a day with identical
+          # pricing data produces changed=false and no commit churn.
+          changed = previous is None or not result.diff.is_empty
           record(
               [
                   "### Daily sync result",
@@ -121,8 +125,9 @@ jobs:
                   f"- models: {len(result.snapshot.models)}",
                   f"- quarantine allowed: {result.decision.allowed}",
                   f"- force_override: {force}",
+                  f"- skipped records: {len(result.skipped)}",
                   f"- changes: {len(result.diff.price_changes) + len(result.diff.structural_changes)}",
-                  f"- changed against previous snapshot: {changed}",
+                  f"- changed against current snapshot: {changed}",
               ]
           )
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
@@ -142,24 +147,33 @@ jobs:
             cp data/latest_snapshot.json data/previous_snapshot.json
           fi
           cp data/latest_snapshot.candidate.json data/latest_snapshot.json
+          rm -f data/latest_snapshot.candidate.json
           ls -l data
 
       - name: Commit the accepted snapshot
+        id: commit
         if: steps.sync.outputs.changed == 'true'
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add data
+          # Stage only the canonical tracked snapshot files, never the
+          # temporary candidate file.
+          git add data/latest_snapshot.json
+          if [ -f data/previous_snapshot.json ]; then
+            git add data/previous_snapshot.json
+          fi
           if git diff --cached --quiet; then
             echo "no snapshot change to commit"
+            echo "committed=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           git commit -m "data: accept synced snapshot for run ${GITHUB_RUN_ID}"
           git push origin HEAD:main
+          echo "committed=true" >> "$GITHUB_OUTPUT"
 
       - name: Dispatch the Pages deploy
-        if: steps.sync.outputs.changed == 'true'
+        if: steps.commit.outputs.committed == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh workflow run deploy_pages.yml --ref main
@@ -208,6 +222,24 @@ jobs:
                   raise RuntimeError(f"response from {path} exceeded {MAX_BYTES} bytes")
               return json.loads(body) if body else {}
 
+          def ensure_label():
+              # Creating an issue with an unknown label fails with a 422, so
+              # create the alert label first when it is absent.
+              try:
+                  api("GET", f"/repos/{REPO}/labels/{LABEL}")
+              except urllib.error.HTTPError as exc:
+                  if exc.code != 404:
+                      raise
+                  api(
+                      "POST",
+                      f"/repos/{REPO}/labels",
+                      {
+                          "name": LABEL,
+                          "color": "b60205",
+                          "description": "daily sync has failed repeatedly",
+                      },
+                  )
+
           status = os.environ.get("JOB_STATUS", "").strip().lower()
           failed_now = status == "failure"
 
@@ -250,13 +282,14 @@ jobs:
                   api("POST", f"/repos/{REPO}/issues/{open_issues[0]['number']}/comments", {"body": body})
                   print(f"commented on alert issue #{open_issues[0]['number']}")
               else:
+                  ensure_label()
                   created = api(
                       "POST",
                       f"/repos/{REPO}/issues",
                       {"title": title, "body": body, "labels": [LABEL]},
                   )
                   print(f"opened alert issue #{created['number']}")
-          elif not failed_now and open_issues:
+          elif status == "success" and open_issues:
               for issue in open_issues:
                   api(
                       "PATCH",

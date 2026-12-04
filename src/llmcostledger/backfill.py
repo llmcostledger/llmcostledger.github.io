@@ -340,6 +340,10 @@ def normalize_snapshot(
                 f"commit {sha}: entry {model_key!r} must be an object, "
                 f"got {type(entry).__name__}"
             )
+        if normalizer.is_schema_documentation_entry(model_key, entry):
+            # The file's schema template (sample_spec) is documentation, not
+            # a model; historical snapshots carry it too, so skip it cleanly.
+            continue
         try:
             specs.append(normalizer.normalize_litellm_entry(model_key, entry))
         except SchemaValidationError as exc:

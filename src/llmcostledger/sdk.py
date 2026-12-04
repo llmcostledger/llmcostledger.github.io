@@ -30,7 +30,11 @@ DEFAULT_SITE_URL = "https://llmcostledger.github.io"
 SEED_SNAPSHOT_ID = "seed-2025-06-01"
 
 MAX_SEED_BYTES = 8_000_000
-MAX_LATEST_BYTES = 4_000_000
+MAX_LATEST_BYTES = 25_000_000
+# Providers publish rounded cache prices (a round 0.3 next to a precise
+# 0.2954 input price is a 1.6% gap), so the cache-read sanity check allows a
+# small rounding tolerance before it calls a record corrupt.
+_CACHE_PRICE_TOLERANCE = 1.05
 MAX_CACHE_BYTES = 16_000_000
 DEFAULT_TIMEOUT_S = 20.0
 CACHE_VERSION = 1
@@ -454,7 +458,7 @@ def verify_snapshot(snapshot: DailySnapshot) -> VerificationReport:
         if (
             cached is not None
             and spec.input_cost_per_million_usd is not None
-            and cached > spec.input_cost_per_million_usd
+            and cached > spec.input_cost_per_million_usd * _CACHE_PRICE_TOLERANCE
         ):
             cache_above_input.append(spec.canonical_slug)
     checks.append(
@@ -470,27 +474,29 @@ def verify_snapshot(snapshot: DailySnapshot) -> VerificationReport:
         CheckResult(
             "cache_read_not_above_input",
             not cache_above_input,
-            "cached input never costs more than fresh input"
+            "cached input never costs more than fresh input beyond rounding"
             if not cache_above_input
             else "cache read above input for " + ", ".join(cache_above_input),
         )
     )
 
+    # The two window fields are independent provider-reported limits, not a
+    # containment pair: several providers publish max_output_tokens as the
+    # total context window (a power-of-two figure just above the input
+    # limit), speech records pair a small text input limit with a large
+    # output figure, and embedding/moderation records publish 0 for the
+    # side that does not apply. The integrity rule is non-negativity only.
     bad_windows = [
         spec.canonical_slug
         for spec in snapshot.models
-        if spec.max_input_tokens is not None and spec.max_input_tokens <= 0
-        or (
-            spec.max_input_tokens is not None
-            and spec.max_output_tokens is not None
-            and spec.max_output_tokens > spec.max_input_tokens
-        )
+        if (spec.max_input_tokens is not None and spec.max_input_tokens < 0)
+        or (spec.max_output_tokens is not None and spec.max_output_tokens < 0)
     ]
     checks.append(
         CheckResult(
             "context_windows",
             not bad_windows,
-            "context windows are positive and outputs fit the input window"
+            "context windows are non-negative when declared"
             if not bad_windows
             else "invalid context windows for " + ", ".join(bad_windows),
         )

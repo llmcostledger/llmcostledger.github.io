@@ -834,3 +834,19 @@ def test_m2_sources_have_no_wall_clock_stubs_or_placeholders(
         "except:",
     ):
         assert banned not in source, f"{module_name}.py contains {banned!r}"
+
+
+def test_backfill_skips_sample_spec_entry() -> None:
+    payload = _payload()
+    payload["sample_spec"] = {
+        "max_input_tokens": "max input tokens, if the provider specifies it",
+        "max_output_tokens": "max output tokens, if the provider specifies it",
+        "deprecation_date": "date when the model becomes deprecated",
+    }
+    _snapshot, merged = backfill.normalize_snapshot(SHA_A, COMMIT_DATES[SHA_A], payload)
+    slugs = {spec.canonical_slug for spec in merged}
+    assert "sample-spec" not in slugs
+    assert "gpt-4o" in slugs
+    report, _ = backfill.check_anchor(_config(), SHA_A, payload, COMMIT_DATES[SHA_A])
+    assert report.model_count == len(payload)
+    assert report.normalized_count == len(merged)

@@ -9,9 +9,10 @@ from __future__ import annotations
 
 import math
 import re
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
-from .errors import SchemaValidationError
+from .errors import EntrySkipped, SchemaValidationError
 from .models import ModelSpec
 
 _COST_PER_MILLION = 1_000_000.0
@@ -62,10 +63,29 @@ def _fail(entry: dict[str, Any], message: str) -> SchemaValidationError:
     return SchemaValidationError(f"entry {name!r}: {message}")
 
 
-def _require_finite_nonnegative(value: Any, field: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+def _coerce_number(value: Any, field: str) -> float:
+    """Coerce an int, float or numeric string to float.
+
+    Both live feeds publish numbers as JSON strings in places (OpenRouter
+    prices are always strings), so a string that parses as a decimal is a
+    number; anything else is a schema failure.
+    """
+    if isinstance(value, bool):
         raise SchemaValidationError(f"field {field!r} must be a number, got {value!r}")
-    number = float(value)
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        try:
+            return float(Decimal(value.strip()))
+        except (InvalidOperation, ValueError, OverflowError):
+            raise SchemaValidationError(
+                f"field {field!r} must be a number, got {value!r}"
+            ) from None
+    raise SchemaValidationError(f"field {field!r} must be a number, got {value!r}")
+
+
+def _require_finite_nonnegative(value: Any, field: str) -> float:
+    number = _coerce_number(value, field)
     if not math.isfinite(number):
         raise SchemaValidationError(f"field {field!r} must be finite, got {number}")
     if number < 0:
@@ -74,11 +94,66 @@ def _require_finite_nonnegative(value: Any, field: str) -> float:
 
 
 def _require_nonnegative_int(value: Any, field: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
+    if isinstance(value, bool):
         raise SchemaValidationError(f"field {field!r} must be an integer, got {value!r}")
-    if value < 0:
+    if isinstance(value, int):
+        number = value
+    elif isinstance(value, float) and float(value).is_integer():
+        number = int(value)
+    elif isinstance(value, str):
+        try:
+            decimal = Decimal(value.strip())
+        except (InvalidOperation, ValueError):
+            raise SchemaValidationError(
+                f"field {field!r} must be an integer, got {value!r}"
+            ) from None
+        if decimal != decimal.to_integral_value() or not math.isfinite(float(decimal)):
+            raise SchemaValidationError(
+                f"field {field!r} must be an integer, got {value!r}"
+            )
+        number = int(decimal)
+    else:
+        raise SchemaValidationError(f"field {field!r} must be an integer, got {value!r}")
+    if number < 0:
         raise SchemaValidationError(f"field {field!r} must be non-negative, got {value}")
-    return value
+    return number
+
+
+# Numeric fields a LiteLLM model entry may carry; a non-numeric string in any
+# of them marks the entry as schema documentation rather than a model.
+_LITELLM_NUMERIC_FIELDS = (
+    "max_input_tokens",
+    "max_output_tokens",
+    "max_tokens",
+    "input_cost_per_token",
+    "output_cost_per_token",
+    "cache_read_input_token_cost",
+)
+
+
+def is_schema_documentation_entry(identifier: str, entry: dict[str, Any]) -> bool:
+    """True for LiteLLM schema/documentation records that are not models.
+
+    The published file carries a `sample_spec` template whose numeric fields
+    hold descriptive sentences. An entry counts as documentation when it is
+    that template, or when a numeric field holds a non-numeric string and the
+    entry carries neither a `mode` nor a `litellm_provider` (both are present
+    on every real model record).
+    """
+    if identifier == "sample_spec":
+        return True
+    if not isinstance(entry, dict):
+        return False
+    if "mode" in entry or "litellm_provider" in entry:
+        return False
+    for field in _LITELLM_NUMERIC_FIELDS:
+        raw = entry.get(field)
+        if isinstance(raw, str):
+            try:
+                Decimal(raw.strip())
+            except (InvalidOperation, ValueError):
+                return True
+    return False
 
 
 def canonical_slug(identifier: str) -> str:
@@ -136,6 +211,19 @@ def normalize_openrouter_entry(entry: dict[str, Any]) -> ModelSpec:
     pricing = entry.get("pricing")
     if not isinstance(pricing, dict):
         raise _fail(entry, "missing required object field 'pricing'")
+
+    # OpenRouter marks routing entries (auto routers and similar) with a
+    # negative price; those are sentinels, not models, so the parser skips
+    # them instead of failing the whole feed.
+    for price_field in ("prompt", "completion", "input_cache_read"):
+        raw_price = pricing.get(price_field)
+        if raw_price is None:
+            continue
+        if _coerce_number(raw_price, price_field) < 0:
+            raise EntrySkipped(
+                f"openrouter entry {model_id!r} skipped: negative {price_field} "
+                "price marks a routing sentinel, not a priced model"
+            )
 
     slug = canonical_slug(model_id)
     context_length = entry.get("context_length")

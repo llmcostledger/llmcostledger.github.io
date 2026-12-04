@@ -252,6 +252,23 @@ SIMULATOR_SCRIPT = """
     return DATA.models[0];
   }
 
+  function resolveModel(param) {
+    if (!param) { return DATA.defaults.model; }
+    var i;
+    for (i = 0; i < DATA.models.length; i += 1) {
+      if (DATA.models[i].slug === param) { return param; }
+    }
+    var matches = [];
+    for (i = 0; i < DATA.models.length; i += 1) {
+      var slug = DATA.models[i].slug;
+      if (slug.endsWith("/" + param) || slug.split("/").pop() === param) {
+        matches.push(slug);
+      }
+    }
+    if (matches.length === 1) { return matches[0]; }
+    return DATA.defaults.model;
+  }
+
   function payAttentionToErrors(message) {
     var error = document.getElementById("sim-error");
     if (!error) { return; }
@@ -287,6 +304,18 @@ SIMULATOR_SCRIPT = """
       DATA.defaults.request_output_tokens);
     var economics = breakEven(model, gpu, DATA.defaults.gpu_hours, volume,
       DATA.defaults.input_share, DATA.defaults.cache_hit, DATA.defaults.retry);
+    // A model that does not fit on one GPU is priced on the smallest whole
+    // GPU count that holds it; a model with no architecture profile is
+    // API-only and gets no GPU-side figures at all.
+    var gpuCount = memory
+      ? Math.max(1, Math.ceil(memory.total_gib / gpu.vram_gib))
+      : 1;
+    var gpuDayTotal = (economics && memory)
+      ? economics.daily_gpu_usd * gpuCount
+      : null;
+    var breakEvenTotal = (economics && memory)
+      ? economics.break_even_daily_tokens * gpuCount
+      : null;
 
     var set = function (id, text) {
       var el = document.getElementById(id);
@@ -298,33 +327,44 @@ SIMULATOR_SCRIPT = """
     set("out-total", memory ? fmt(memory.total_gib, 2) + " GiB" : "n/a");
     set("out-blended", fmt(prices.blended_per_million, 4));
     set("out-request", "$" + fmt(prices.request_usd, 6));
-    set("out-gpu-day", economics ? "$" + fmt(economics.daily_gpu_usd, 2) : "n/a");
+    set("out-gpu-day", gpuDayTotal !== null ? "$" + fmt(gpuDayTotal, 2) : "n/a");
     set("out-api-day", economics ? "$" + fmt(economics.daily_api_usd, 2) : "n/a");
-    set("out-breakeven", economics
-      ? humanizeTokens(Math.round(economics.break_even_daily_tokens)) + " tokens/day"
+    set("out-breakeven", breakEvenTotal !== null
+      ? humanizeTokens(Math.round(breakEvenTotal)) + " tokens/day"
       : "n/a");
     set("out-vram-hours", gpu.vram_gib + " GiB");
 
     var verdict = document.getElementById("out-verdict");
-    if (verdict && economics) {
-      var cheaper = economics.daily_gpu_usd < economics.daily_api_usd;
-      verdict.textContent = cheaper
-        ? "Self-hosting is cheaper at this volume."
-        : "The hosted API is cheaper at this volume.";
-      verdict.className = "status " + (cheaper ? "good" : "bad");
+    if (verdict) {
+      if (!model.arch) {
+        verdict.textContent = "API-only: no published architecture profile "
+          + "for this model, so self-hosting cannot be evaluated.";
+        verdict.className = "status";
+      } else if (economics) {
+        var cheaper = gpuDayTotal < economics.daily_api_usd;
+        verdict.textContent = cheaper
+          ? (gpuCount > 1
+            ? "Self-hosting on " + gpuCount + " x " + gpu.name
+              + " is cheaper at this volume."
+            : "Self-hosting is cheaper at this volume.")
+          : "The hosted API is cheaper at this volume.";
+        verdict.className = "status " + (cheaper ? "good" : "bad");
+      }
     }
 
     var fit = document.getElementById("out-fit");
     if (fit) {
       if (!memory) {
-        fit.textContent = "No published architecture profile for this model.";
+        fit.textContent = "No published architecture profile for this model; "
+          + "it is available through the hosted API only.";
         fit.className = "status";
       } else if (memory.total_gib <= gpu.vram_gib) {
         fit.textContent = "Fits in " + gpu.name + " (" + gpu.vram_gib + " GiB).";
         fit.className = "status good";
       } else {
-        fit.textContent = "Needs " + fmt(memory.total_gib - gpu.vram_gib, 2)
-          + " GiB more than " + gpu.name + ".";
+        fit.textContent = "Does not fit on 1 x " + gpu.name + " ("
+          + gpu.vram_gib + " GiB): needs " + fmt(memory.total_gib, 2)
+          + " GiB, so it requires at least " + gpuCount + " x " + gpu.name + ".";
         fit.className = "status bad";
       }
     }
@@ -341,7 +381,7 @@ SIMULATOR_SCRIPT = """
   var form = document.getElementById("sim-form");
   if (!form) { return; }
   var initial = readQuery();
-  document.getElementById("sim-model").value = initial.model;
+  document.getElementById("sim-model").value = resolveModel(initial.model);
   document.getElementById("sim-quant").value = initial.quant;
   document.getElementById("sim-ctx").value = initial.ctx;
   document.getElementById("sim-gpu").value = initial.gpu;

@@ -157,15 +157,54 @@ def test_verify_rejects_cache_read_above_input() -> None:
     assert "openai/gpt-4o" in failed["cache_read_not_above_input"].detail
 
 
-def test_verify_rejects_output_window_larger_than_input() -> None:
+def test_verify_accepts_output_window_reported_as_total_context() -> None:
+    # Providers such as Databricks publish max_output_tokens as the total
+    # context window (1,048,576) just above the input limit (1,000,000);
+    # the two fields are independent limits, not a containment pair.
+    snapshot = DailySnapshot(
+        as_of_date="2025-06-02",
+        snapshot_id="total-window",
+        models=(_spec(max_input=1_000_000, max_output=1_048_576),),
+    )
+    report = sdk.verify_snapshot(snapshot)
+    assert "context_windows" not in {check.name for check in report.failed()}
+
+
+def test_verify_rejects_negative_window() -> None:
     snapshot = DailySnapshot(
         as_of_date="2025-06-02",
         snapshot_id="bad-window",
-        models=(_spec(max_input=1000, max_output=4000),),
+        models=(_spec(max_input=-1),),
     )
     report = sdk.verify_snapshot(snapshot)
     assert not report.ok
     assert "context_windows" in {check.name for check in report.failed()}
+
+
+def test_verify_accepts_zero_window_for_not_applicable_side() -> None:
+    # Embedding and moderation records publish 0 for the side that does not
+    # apply (no generated output); that is a declared value, not corruption.
+    snapshot = DailySnapshot(
+        as_of_date="2025-06-02",
+        snapshot_id="zero-window",
+        models=(_spec(max_input=8192, max_output=0),),
+    )
+    report = sdk.verify_snapshot(snapshot)
+    assert "context_windows" not in {check.name for check in report.failed()}
+
+
+def test_verify_accepts_cache_price_within_rounding_tolerance() -> None:
+    # A rounded cache price (0.3) next to a precise input price (0.2954) is
+    # provider rounding, not corrupt data.
+    snapshot = DailySnapshot(
+        as_of_date="2025-06-02",
+        snapshot_id="rounded-cache",
+        models=(_spec(input_cost=0.2954, cache_cost=0.3),),
+    )
+    report = sdk.verify_snapshot(snapshot)
+    assert "cache_read_not_above_input" not in {
+        check.name for check in report.failed()
+    }
 
 
 def test_verify_rejects_empty_snapshot() -> None:
@@ -1121,3 +1160,27 @@ def test_hf_main_reports_a_missing_snapshot(
     missing = tmp_path / "missing.json"
     assert hf_export.main(["--snapshot", str(missing), "--output", str(tmp_path / "o")]) == 1
     assert "SdkError" in capsys.readouterr().err
+
+
+def test_dataset_card_frontmatter_scopes_data_files_to_jsonl(tmp_path: Path) -> None:
+    result = hf_export.export_snapshot(_export_snapshot(), tmp_path / "dataset", parquet=False)
+    card = Path(result.dataset_card_path).read_text(encoding="utf-8")
+    frontmatter = card.split("---", 2)[1]
+    assert "configs:" in frontmatter
+    assert "data_files:" in frontmatter
+    assert "path: snapshot.jsonl" in frontmatter
+    assert "dataset_manifest.json" not in frontmatter
+
+
+def test_dataset_card_frontmatter_points_at_parquet_when_emitted(tmp_path: Path) -> None:
+    pytest.importorskip("pyarrow.parquet")
+    result = hf_export.export_snapshot(_export_snapshot(), tmp_path / "dataset")
+    assert result.parquet_path is not None
+    card = Path(result.dataset_card_path).read_text(encoding="utf-8")
+    frontmatter = card.split("---", 2)[1]
+    assert "path: snapshot.parquet" in frontmatter
+    assert "dataset_manifest.json" not in frontmatter
+
+
+def test_sdk_default_latest_limit_covers_the_full_live_catalog() -> None:
+    assert sdk.MAX_LATEST_BYTES == 25_000_000

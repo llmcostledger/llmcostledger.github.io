@@ -175,17 +175,40 @@ def render_parquet(
 
 
 def render_dataset_card(
-    snapshot: DailySnapshot, row_count: int, *, digest: str, dataset_id: str
+    snapshot: DailySnapshot,
+    row_count: int,
+    *,
+    digest: str,
+    dataset_id: str,
+    parquet_available: bool = False,
 ) -> str:
-    """A dataset card describing one exported snapshot."""
+    """A dataset card describing one exported snapshot.
+
+    The YAML frontmatter declares exactly one data file under
+    ``configs.data_files``: the Parquet file when it was emitted, otherwise
+    the JSONL file. The manifest is metadata about the export, never a data
+    file, so it is kept out of the config on purpose.
+    """
     snapshot = _require_snapshot(snapshot, "snapshot")
     if not isinstance(snapshot.snapshot_id, str) or not snapshot.snapshot_id:
         raise ExportError("snapshot_id must be a non-empty string")
     if not isinstance(row_count, int) or isinstance(row_count, bool) or row_count < 1:
         raise ExportError(f"row_count must be a positive integer, got {row_count!r}")
+    data_file = "snapshot.parquet" if parquet_available else "snapshot.jsonl"
+    frontmatter = (
+        "---\n"
+        "configs:\n"
+        "- config_name: default\n"
+        "  data_files:\n"
+        "  - split: train\n"
+        f"    path: {data_file}\n"
+        "---\n"
+        "\n"
+    )
     fields = "\n".join(f"- `{field}`" for field in ROW_FIELDS)
     return (
-        f"# {dataset_id}\n"
+        frontmatter
+        + f"# {dataset_id}\n"
         "\n"
         "Daily snapshot of published large language model prices, context windows\n"
         "and cache-read rates, exported from the llmcostledger ledger.\n"
@@ -266,7 +289,11 @@ def export_snapshot(
     files: dict[str, bytes] = {
         "snapshot.jsonl": jsonl_data,
         "README.md": render_dataset_card(
-            snapshot, len(rows), digest=digest, dataset_id=dataset_id
+            snapshot,
+            len(rows),
+            digest=digest,
+            dataset_id=dataset_id,
+            parquet_available=parquet_bytes is not None,
         ).encode("utf-8"),
         "dataset_manifest.json": (
             json.dumps(

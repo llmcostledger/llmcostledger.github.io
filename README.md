@@ -30,7 +30,7 @@ standard library, and a curated snapshot ships inside the wheel, so a fresh
 ## Install
 
 ```bash
-python -m pip install ./llmcostledger          # from a checkout
+python -m pip install .                        # from a checkout
 python -m pip install "llmcostledger[hf]"      # adds pyarrow for Parquet export
 ```
 
@@ -42,7 +42,7 @@ Python 3.11 or newer. `dependencies = []` in `pyproject.toml`;
 ```bash
 llmcostledger calc --model openai/gpt-4o --input-tokens 8000 --output-tokens 500
 llmcostledger calc --model openai/gpt-4o --cache-hit-rate 0.6 --retry-rate 0.05
-llmcostledger vram --model meta-llama/llama-3.3-70b-instruct --quantization int4 --context 8192
+llmcostledger vram --model meta/llama-3.3-70b-instruct --quantization int4 --context 8192
 llmcostledger breakeven --model openai/gpt-4o --daily-tokens 100000000 --gpu a100-80gb
 llmcostledger list --json
 llmcostledger diff --previous old_snapshot.json --current new_snapshot.json
@@ -57,12 +57,14 @@ exit 2.
 ## Python SDK
 
 ```python
+from datetime import UTC, datetime
+
 from llmcostledger import sdk
 
 snapshot = sdk.load_seed_snapshot()              # no network, no files needed
 spec = sdk.find_model(snapshot, "gpt-4o")        # canonical slug, alias or display name
 report = sdk.cost_report(spec, input_tokens=8000, output_tokens=500, cache_hit_rate=0.6)
-print(report.total_usd)
+print(report["request_cost_usd"])
 
 live = sdk.sync_latest(now=datetime.now(UTC))    # bounded GET + versioned disk cache
 ```
@@ -76,7 +78,7 @@ disk so a repeated call works offline.
 `llmcostledger build-site --output _site` writes:
 
 - `index.html`, `models/<slug>.html`, `calculator/index.html`, `changelog/index.html`, `drift/index.html`
-- `api/v1/latest.json` and `api/models.json`
+- `api/v1/latest.json`, `api/v1/changelog.json` and `api/models.json`
 - `feed.xml`, `rss.xml`, `sitemap.xml`, `robots.txt`
 - `assets/site.css`, and three SVG badges per model under `badges/`: price per 1M tokens, context window, last sync date
 
@@ -84,6 +86,13 @@ The calculator page is a static simulator: `calculator/index.html?model=<slug>`
 computes cost, VRAM, KV cache and self-host break-even in the browser from the
 snapshot embedded in the page. The site is rebuilt from the committed snapshot on
 every deploy, so the published JSON API and the pages never disagree.
+
+Per-model JSON lives at `api/v1/models/<file_slug>.json`, where `<file_slug>`
+is the sanitized file segment for the model, not the raw canonical slug:
+`openai/gpt-4o` is served from `api/v1/models/openai-gpt-4o.json`. The
+`endpoints.model_template` value in `latest.json` uses the same `{file_slug}`
+placeholder, and each record in `latest.json` carries its exact `urls.json`
+path, so consumers never need to guess the mapping.
 
 ## Dataset export
 
