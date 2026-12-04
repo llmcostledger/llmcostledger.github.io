@@ -405,11 +405,96 @@ def test_diff_detects_deprecation_and_addition():
     ]
 
 
-def test_diff_skips_price_when_one_side_is_missing():
+def test_diff_records_price_gain_from_none():
     previous = _snapshot([_spec("model-a", input_cost=None)])
     current = _snapshot([_spec("model-a", input_cost=5.0)], snapshot_id="snap-2")
     diff = diff_snapshots(previous, current)
-    assert diff.price_changes == ()
+    assert not diff.is_empty
+    assert len(diff.price_changes) == 1
+    change = diff.price_changes[0]
+    assert change.field == "input_cost_per_million_usd"
+    assert change.old_value is None
+    assert change.new_value == 5.0
+    assert change.change_ratio is None
+
+
+def test_diff_records_cache_price_gain_from_none():
+    # The GPT-4o shape: a cache-read price appears where none was declared.
+    previous = _snapshot([_spec("model-a", cache_cost=None)])
+    current = _snapshot([_spec("model-a", cache_cost=1.25)], snapshot_id="snap-2")
+    diff = diff_snapshots(previous, current)
+    assert not diff.is_empty
+    assert len(diff.price_changes) == 1
+    change = diff.price_changes[0]
+    assert change.field == "cache_read_cost_per_million_usd"
+    assert change.old_value is None
+    assert change.new_value == 1.25
+    assert change.change_ratio is None
+
+
+def test_diff_records_price_loss_to_none():
+    previous = _snapshot([_spec("model-a", output_cost=1.25)])
+    current = _snapshot([_spec("model-a", output_cost=None)], snapshot_id="snap-2")
+    diff = diff_snapshots(previous, current)
+    assert not diff.is_empty
+    assert len(diff.price_changes) == 1
+    change = diff.price_changes[0]
+    assert change.field == "output_cost_per_million_usd"
+    assert change.old_value == 1.25
+    assert change.new_value is None
+    assert change.change_ratio is None
+
+
+def test_diff_records_none_transitions_on_every_price_field():
+    previous = _snapshot(
+        [_spec("model-a", input_cost=None, output_cost=2.0, cache_cost=0.5)]
+    )
+    current = _snapshot(
+        [_spec("model-a", input_cost=1.0, output_cost=None, cache_cost=None)],
+        snapshot_id="snap-2",
+    )
+    diff = diff_snapshots(previous, current)
+    by_field = {c.field: c for c in diff.price_changes}
+    assert set(by_field) == {
+        "input_cost_per_million_usd",
+        "output_cost_per_million_usd",
+        "cache_read_cost_per_million_usd",
+    }
+    assert all(c.change_ratio is None for c in diff.price_changes)
+    assert by_field["input_cost_per_million_usd"].old_value is None
+    assert by_field["output_cost_per_million_usd"].new_value is None
+    assert by_field["cache_read_cost_per_million_usd"].new_value is None
+
+
+def test_render_changelog_labels_none_transitions():
+    previous = _snapshot([_spec("model-a", input_cost=None, cache_cost=1.25)])
+    current = _snapshot(
+        [_spec("model-a", input_cost=5.0, cache_cost=None)], snapshot_id="snap-2"
+    )
+    text = render_changelog(diff_snapshots(previous, current))
+    assert "price_set model-a input_cost_per_million_usd: none -> 5 (n/a)" in text
+    assert (
+        "price_removed model-a cache_read_cost_per_million_usd: 1.25 -> none (n/a)"
+        in text
+    )
+
+
+def test_quarantine_ignores_none_prices_in_median_pairing():
+    # model-a gains an input price; only model-b is paired for the median,
+    # so the median ratio stays 1.0 and nothing trips or crashes.
+    previous = _snapshot(
+        [_spec("model-a", input_cost=None), _spec("model-b", input_cost=10.0)]
+    )
+    current = _snapshot(
+        [_spec("model-a", input_cost=1.25), _spec("model-b", input_cost=10.0)],
+        snapshot_id="snap-2",
+    )
+    decision = evaluate_quarantine(previous, current)
+    assert decision.allowed
+    median_signal = next(
+        s for s in decision.signals if s.metric == MEDIAN_JUMP_METRIC
+    )
+    assert median_signal.observed == 1.0
 
 
 def test_diff_of_first_snapshot_is_empty():

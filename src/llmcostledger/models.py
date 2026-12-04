@@ -28,9 +28,9 @@ class PriceChange:
 
     canonical_slug: str
     field: str
-    old_value: float
-    new_value: float
-    change_ratio: float
+    old_value: float | None
+    new_value: float | None
+    change_ratio: float | None
 
 
 @dataclass(frozen=True)

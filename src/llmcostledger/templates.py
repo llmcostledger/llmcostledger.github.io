@@ -194,6 +194,12 @@ SIMULATOR_SCRIPT = """
   }
 
   function cost(model, cacheHit, retries, inputShare, inputTokens, outputTokens) {
+    // An undeclared price is unknown, not zero: report null so the UI can
+    // say pricing is unavailable instead of showing a false $0 cost.
+    if (model.input === null || model.input === undefined
+        || model.output === null || model.output === undefined) {
+      return { blended_per_million: null, request_usd: null };
+    }
     var cachedPrice = (model.cache === null || model.cache > model.input)
       ? model.input : model.cache;
     var inputAfterCache = (1 - cacheHit) * model.input + cacheHit * cachedPrice;
@@ -257,6 +263,16 @@ SIMULATOR_SCRIPT = """
     var i;
     for (i = 0; i < DATA.models.length; i += 1) {
       if (DATA.models[i].slug === param) { return param; }
+    }
+    // A provider-qualified value (``openai/gpt-4o``) names the base model
+    // the catalog lists under its bare slug (``gpt-4o``): try the model
+    // tail as an exact slug before any suffix matching, so the primary
+    // record wins instead of an ambiguous multi-match fallback.
+    var tail = param.split("/").pop();
+    if (tail !== param) {
+      for (i = 0; i < DATA.models.length; i += 1) {
+        if (DATA.models[i].slug === tail) { return tail; }
+      }
     }
     var matches = [];
     for (i = 0; i < DATA.models.length; i += 1) {
@@ -326,7 +342,8 @@ SIMULATOR_SCRIPT = """
     set("out-act", memory ? fmt(memory.activation_gib, 2) + " GiB" : "n/a");
     set("out-total", memory ? fmt(memory.total_gib, 2) + " GiB" : "n/a");
     set("out-blended", fmt(prices.blended_per_million, 4));
-    set("out-request", "$" + fmt(prices.request_usd, 6));
+    set("out-request", prices.request_usd === null
+      ? "n/a" : "$" + fmt(prices.request_usd, 6));
     set("out-gpu-day", gpuDayTotal !== null ? "$" + fmt(gpuDayTotal, 2) : "n/a");
     set("out-api-day", economics ? "$" + fmt(economics.daily_api_usd, 2) : "n/a");
     set("out-breakeven", breakEvenTotal !== null
@@ -336,7 +353,13 @@ SIMULATOR_SCRIPT = """
 
     var verdict = document.getElementById("out-verdict");
     if (verdict) {
-      if (!model.arch) {
+      var priced = model.input !== null && model.input !== undefined
+        && model.output !== null && model.output !== undefined;
+      if (!priced) {
+        verdict.textContent = "Pricing unavailable: no published API price "
+          + "for this model, so no cost comparison can be made.";
+        verdict.className = "status";
+      } else if (!model.arch) {
         verdict.textContent = "API-only: no published architecture profile "
           + "for this model, so self-hosting cannot be evaluated.";
         verdict.className = "status";

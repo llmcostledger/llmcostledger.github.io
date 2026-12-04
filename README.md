@@ -125,8 +125,10 @@ access token, a PyPI password or a stored registry credential.
 The sync job reads the two public price feeds with a 16 MB byte cap and a 30 s
 timeout each, merges them through the alias resolver (LiteLLM wins on a
 conflict), and runs the anomaly quarantine. The quarantine blocks a snapshot when
-the model count drops by more than 35%, or when a model's price jumps by more
-than 10x the median, unless the manual run sets `force_override`.
+the model count drops by more than 35%, when the median input price across the
+models present in both snapshots moves by a factor of more than 10, or when any
+matched model's input price drops by more than 35%, unless the manual run sets
+`force_override`.
 
 The workflow is the only clock adapter: it stamps `as_of_date` and `snapshot_id`
 from `date -u` and passes them in, so the library never reads the wall clock. A

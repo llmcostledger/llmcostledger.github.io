@@ -239,6 +239,43 @@ def test_find_model_slug_suffix() -> None:
     assert spec.canonical_slug == "openai/gpt-4o-mini"
 
 
+def _live_style_snapshot() -> DailySnapshot:
+    """A small catalog in the shape the live merged feeds produce: the
+    best-known models under bare slugs, plus reseller-prefixed listings of
+    the same base models."""
+    return DailySnapshot(
+        as_of_date="2026-12-04",
+        snapshot_id="live-test",
+        models=(
+            _spec("abliteration/abliterated-model"),
+            _spec("gpt-4o"),
+            _spec("llama-3.1-8b-instruct"),
+            _spec("llama-3.3-70b-instruct"),
+            _spec("scaleway/meta/llama-3.3-70b-instruct"),
+        ),
+    )
+
+
+def test_find_model_provider_qualified_seed_id_resolves_to_bare_slug() -> None:
+    snapshot = _live_style_snapshot()
+    spec = sdk.find_model(snapshot, "openai/gpt-4o")
+    assert spec.canonical_slug == "gpt-4o"
+    spec = sdk.find_model(snapshot, "meta/llama-3.1-8b-instruct")
+    assert spec.canonical_slug == "llama-3.1-8b-instruct"
+
+
+def test_find_model_tail_match_prefers_primary_over_reseller() -> None:
+    snapshot = _live_style_snapshot()
+    spec = sdk.find_model(snapshot, "meta/llama-3.3-70b-instruct")
+    assert spec.canonical_slug == "llama-3.3-70b-instruct"
+
+
+def test_find_model_feed_form_identifier_resolves() -> None:
+    snapshot = _live_style_snapshot()
+    spec = sdk.find_model(snapshot, "meta-llama/llama-3.3-70b-instruct")
+    assert spec.canonical_slug == "llama-3.3-70b-instruct"
+
+
 def test_find_model_unknown_names_the_snapshot() -> None:
     with pytest.raises(SdkError, match="not in snapshot seed-2025-06-01"):
         sdk.find_model(sdk.load_seed_snapshot(), "no-such-model")

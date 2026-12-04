@@ -38,9 +38,8 @@ from .errors import (
     SiteBuildError,
 )
 from .io_guard import atomic_write_bytes
-from .models import DailySnapshot, ModelSpec, OpenWeightProfile
+from .models import DailySnapshot, ModelSpec, OpenWeightProfile, PriceChange
 from .svg_badges import (
-    badge_filename,
     format_price,
     humanize_tokens,
     render_context_badge,
@@ -353,6 +352,13 @@ def _resolve_query_spec(snapshot: DailySnapshot, raw: str) -> ModelSpec:
     for spec in snapshot.models:
         if folded in {alias.casefold() for alias in spec.aliases}:
             return spec
+    if "/" in folded:
+        # A provider-qualified value names the base model the live catalog
+        # lists under its bare slug (``openai/gpt-4o`` -> ``gpt-4o``).
+        tail = folded.rsplit("/", 1)[-1]
+        for spec in snapshot.models:
+            if spec.canonical_slug.casefold() == tail:
+                return spec
     suffix_matches = [
         spec
         for spec in snapshot.models
@@ -370,13 +376,35 @@ def _find_gpu(config: SiteBuildConfig, gpu_id: str) -> GpuOption:
     raise SimulatorQueryError(f"unknown gpu {gpu_id!r}")
 
 
+def _profile_tail(canonical_slug: str) -> str:
+    """The model part of a slug, without any provider path segments."""
+    return canonical_slug.rsplit("/", 1)[-1]
+
+
+def match_architecture_profile(
+    profiles: tuple[ArchitectureProfile, ...], canonical_slug: str
+) -> ArchitectureProfile | None:
+    """Find the architecture profile for a model slug, or None.
+
+    Exact canonical slug first. Feeds also name the same base model through
+    reseller prefixes (``deepinfra/qwen/...``, ``scaleway/meta/...``), so a
+    second pass compares the model tail: the architecture is a property of
+    the base model, not of the listing that carried it into the catalog.
+    """
+    for profile in profiles:
+        if profile.canonical_slug == canonical_slug:
+            return profile
+    tail = _profile_tail(canonical_slug)
+    for profile in profiles:
+        if _profile_tail(profile.canonical_slug) == tail:
+            return profile
+    return None
+
+
 def _find_profile(
     config: SiteBuildConfig, canonical_slug: str
 ) -> ArchitectureProfile | None:
-    for profile in config.architecture_profiles:
-        if profile.canonical_slug == canonical_slug:
-            return profile
-    return None
+    return match_architecture_profile(config.architecture_profiles, canonical_slug)
 
 
 def has_api_price(spec: ModelSpec) -> bool:
@@ -745,20 +773,37 @@ def _model_link(segments: dict[str, str], spec: ModelSpec) -> str:
     )
 
 
-def _change_rows(diff: LedgerDiff) -> list[list[str]]:
+def _change_tag(change: PriceChange) -> tuple[str, str]:
+    """CSS direction class and delta text for one price change.
+
+    A change to or from an undeclared price has no ratio; it is labelled as
+    the price appearing or disappearing instead of a percentage.
+    """
+    if change.change_ratio is None:
+        return "", "new price" if change.old_value is None else "price removed"
+    direction = "down" if change.change_ratio < 0 else "up"
+    return direction, f"{change.change_ratio * 100:+.1f}%"
+
+
+def _change_model_link(segments: dict[str, str], slug: str) -> str:
+    segment = segments.get(slug)
+    if segment is None:
+        # A model that left the catalog has no page in the current snapshot.
+        segment = slug_segment(slug)
+    return f'<a href="/models/{segment}.html">{escape(slug)}</a>'
+
+
+def _change_rows(diff: LedgerDiff, segments: dict[str, str]) -> list[list[str]]:
     rows: list[list[str]] = []
     for change in diff.price_changes:
-        direction = "down" if change.change_ratio < 0 else "up"
+        direction, delta = _change_tag(change)
         rows.append(
             [
-                (
-                    f'<a href="/models/{slug_segment(change.canonical_slug)}.html">'
-                    f"{escape(change.canonical_slug)}</a>"
-                ),
+                _change_model_link(segments, change.canonical_slug),
                 escape(PRICE_FIELD_LABELS.get(change.field, change.field)),
                 _price_cell(change.old_value),
                 _price_cell(change.new_value),
-                f'<span class="tag {direction}">{change.change_ratio * 100:+.1f}%</span>',
+                f'<span class="tag {direction}">{escape(delta)}</span>',
             ]
         )
     for change in diff.structural_changes:
@@ -766,10 +811,7 @@ def _change_rows(diff: LedgerDiff) -> list[list[str]]:
         new = "n/a" if change.new_value is None else f"{change.new_value:,}"
         rows.append(
             [
-                (
-                    f'<a href="/models/{slug_segment(change.canonical_slug)}.html">'
-                    f"{escape(change.canonical_slug)}</a>"
-                ),
+                _change_model_link(segments, change.canonical_slug),
                 escape(change.change_type),
                 escape(change.field or "-"),
                 escape(old),
@@ -779,17 +821,19 @@ def _change_rows(diff: LedgerDiff) -> list[list[str]]:
     return rows
 
 
-def _change_list(diff: LedgerDiff, limit: int = 8) -> str:
+def _change_list(
+    diff: LedgerDiff, segments: dict[str, str], limit: int = 8
+) -> str:
     if diff.is_empty:
         return '<p class="note">No price or context changes in this snapshot.</p>'
     items: list[str] = []
     for change in diff.price_changes[:limit]:
-        direction = "down" if change.change_ratio < 0 else "up"
+        direction, delta = _change_tag(change)
         items.append(
             f'<li class="{direction}"><em>{escape(change.canonical_slug)}</em> '
             f"{escape(PRICE_FIELD_LABELS.get(change.field, change.field))} "
             f"{_price_cell(change.old_value)} to {_price_cell(change.new_value)} "
-            f"({change.change_ratio * 100:+.1f}%)</li>"
+            f"({escape(delta)})</li>"
         )
     for change in diff.structural_changes[: max(0, limit - len(items))]:
         items.append(
@@ -892,7 +936,7 @@ def render_index_page(
         "<h2>The ledger</h2>"
         f"{table}"
         "<h2>Recent changes</h2>"
-        f"{_change_list(diff) if diff is not None else _empty_changes_note()}"
+        f"{_change_list(diff, segments) if diff is not None else _empty_changes_note()}"
         "<h2>How the numbers are made</h2>"
         '<div class="grid-2">'
         '<div class="card"><h3>Effective cost</h3>'
@@ -942,16 +986,19 @@ def render_model_page(
     snapshot: DailySnapshot,
     canonical_slug: str,
     config: SiteBuildConfig,
+    *,
+    segments: dict[str, str] | None = None,
 ) -> str:
     """One model: prices, context, badges, reference cost and deep links."""
     snapshot = _require_snapshot(snapshot, "snapshot")
     config = _require_config(config)
     spec = _find_spec(snapshot, canonical_slug)
-    segments = model_segments(snapshot)
+    if segments is None:
+        segments = model_segments(snapshot)
     segment = segments[spec.canonical_slug]
     page_path = f"/models/{segment}.html"
     page_url = absolute_url(config, page_path)
-    badge_path = f"/badges/{badge_filename(spec.canonical_slug)}"
+    badge_path = f"/badges/{segment}.svg"
     profile = _find_profile(config, spec.canonical_slug)
     defaults = config.simulator
     gpu = _find_gpu(config, config.default_gpu_id)
@@ -1195,7 +1242,9 @@ def render_latest_api(
         },
         "endpoints": {
             "latest": f"{API_ROOT}/latest.json",
-            "snapshot": f"{API_ROOT}/snapshots/{snapshot.snapshot_id}.json",
+            "snapshot": (
+                f"{API_ROOT}/snapshots/{slug_segment(snapshot.snapshot_id)}.json"
+            ),
             "model_template": f"{API_ROOT}/models/{'{file_slug}'}.json",
             "feed": "/feed.xml",
             "sitemap": "/sitemap.xml",
@@ -1275,7 +1324,7 @@ def render_changelog_page(
         table = _empty_changes_note()
         count_note = "No previous snapshot to compare."
     else:
-        rows = _change_rows(diff)
+        rows = _change_rows(diff, model_segments(snapshot))
         table = (
             render_table(
                 caption=(
@@ -1532,6 +1581,7 @@ def render_calculator_page(
 
     glance_rows: list[list[str]] = []
     glance_skips: list[tuple[str, str]] = []
+    segments = model_segments(snapshot)
     for spec in _sorted_specs(snapshot):
         if not has_api_price(spec):
             glance_skips.append((spec.display_name, "no declared input and output price"))
@@ -1551,7 +1601,7 @@ def render_calculator_page(
             continue
         glance_rows.append(
             [
-                _model_link(model_segments(snapshot), spec),
+                _model_link(segments, spec),
                 _fmt_gib(glance.total_vram_gib),
                 (
                     "no profile"
@@ -1753,9 +1803,11 @@ def render_rss_feed(
     if diff is not None and not diff.is_empty:
         parts = []
         for change in diff.price_changes[:20]:
+            _, delta = _change_tag(change)
+            old = "none" if change.old_value is None else f"{change.old_value:g}"
+            new = "none" if change.new_value is None else f"{change.new_value:g}"
             parts.append(
-                f"{change.canonical_slug} {change.field} {change.old_value:g} to "
-                f"{change.new_value:g} ({change.change_ratio * 100:+.1f}%)"
+                f"{change.canonical_slug} {change.field} {old} to {new} ({delta})"
             )
         for change in diff.structural_changes[:20]:
             parts.append(
@@ -1838,14 +1890,24 @@ def render_robots(config: SiteBuildConfig) -> str:
 
 
 def render_badges(
-    snapshot: DailySnapshot, config: SiteBuildConfig
+    snapshot: DailySnapshot,
+    config: SiteBuildConfig,
+    *,
+    segments: dict[str, str] | None = None,
 ) -> dict[str, str]:
-    """Every SVG badge, keyed by site-absolute path."""
+    """Every SVG badge, keyed by site-absolute path.
+
+    Badge files use the collision-free segment mapping, exactly like the
+    pages and JSON records, so two slugs that sanitize alike still get
+    distinct badge files instead of overwriting each other.
+    """
     snapshot = _require_snapshot(snapshot, "snapshot")
     config = _require_config(config)
+    if segments is None:
+        segments = model_segments(snapshot)
     badges: dict[str, str] = {}
     for spec in _sorted_specs(snapshot):
-        segment = slug_segment(spec.canonical_slug)
+        segment = segments[spec.canonical_slug]
         badges[f"/badges/{segment}.svg"] = render_price_badge(spec)
         badges[f"/badges/{segment}-context.svg"] = render_context_badge(spec)
         badges[f"/badges/{segment}-sync.svg"] = render_sync_badge(snapshot)
@@ -1911,14 +1973,19 @@ def render_site_files(
     for spec in _sorted_specs(snapshot):
         segment = segments[spec.canonical_slug]
         files[f"models/{segment}.html"] = render_model_page(
-            snapshot, spec.canonical_slug, config
+            snapshot, spec.canonical_slug, config, segments=segments
         )
         record = _model_api_record(spec, config, segment)
         files[api_model_path(segment).lstrip("/")] = (
             json.dumps(record, sort_keys=True, indent=2, ensure_ascii=False) + "\n"
         )
     files.update(
-        {path.lstrip("/"): svg for path, svg in render_badges(snapshot, config).items()}
+        {
+            path.lstrip("/"): svg
+            for path, svg in render_badges(
+                snapshot, config, segments=segments
+            ).items()
+        }
     )
     encoded: dict[str, bytes] = {}
     for path, text in files.items():
@@ -1997,6 +2064,7 @@ __all__ = [
     "build_site",
     "build_site_from_snapshots",
     "has_api_price",
+    "match_architecture_profile",
     "model_segments",
     "parse_simulator_query",
     "render_badges",

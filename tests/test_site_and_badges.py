@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html.parser
 import json
+import os
 import re
 from pathlib import Path
 from typing import ClassVar
@@ -670,6 +671,147 @@ def test_bedrock_mantle_slug_collision_builds_a_site(tmp_path: Path) -> None:
     assert by_slug["bedrock/mantle/anthropic.claude-fable-5"]["urls"]["json"].endswith(
         f"/models/{other}.json"
     )
+
+
+def _fable_spec(slug: str, name: str) -> ModelSpec:
+    return ModelSpec(
+        slug, name, "P", "litellm", 1.0, 2.0, None, 200000, 8192
+    )
+
+
+def test_bedrock_mantle_collision_badges_exist_and_match_links(
+    tmp_path: Path,
+) -> None:
+    one = _fable_spec(
+        "bedrock-mantle/anthropic.claude-fable-5", "Claude Fable 5 (mantle)"
+    )
+    two = _fable_spec(
+        "bedrock/mantle/anthropic.claude-fable-5", "Claude Fable 5 (bedrock)"
+    )
+    snapshot = DailySnapshot("2026-12-03", "sid", (one, two))
+    segments = site_builder.model_segments(snapshot)
+    root = tmp_path / "out"
+    site_builder.build_site(snapshot, _config(), root)
+    badge_files = set(os.listdir(root / "badges"))
+    latest = json.loads((root / "api/v1/latest.json").read_text(encoding="utf-8"))
+    by_slug = {record["canonical_slug"]: record for record in latest["models"]}
+    for slug in (one.canonical_slug, two.canonical_slug):
+        segment = segments[slug]
+        for key, suffix in (
+            ("badge_price", ".svg"),
+            ("badge_context", "-context.svg"),
+            ("badge_sync", "-sync.svg"),
+        ):
+            filename = f"{segment}{suffix}"
+            # the badge file exists on disk under its exact name
+            assert filename in badge_files
+            # the latest.json record advertises exactly that file
+            assert by_slug[slug]["urls"][key] == f"/badges/{filename}"
+        page = (root / f"models/{segment}.html").read_text(encoding="utf-8")
+        assert f"/badges/{segment}.svg" in page
+        assert f"/badges/{segment}-context.svg" in page
+        assert f"/badges/{segment}-sync.svg" in page
+    # two colliding slugs produce six distinct badge files, not three
+    assert len(badge_files) == 6
+
+
+def test_snapshot_json_filename_matches_advertised_case(tmp_path: Path) -> None:
+    snapshot = _snapshot(snapshot_id="live-20261204T104259Z")
+    root = tmp_path / "out"
+    site_builder.build_site(snapshot, _config(), root)
+    latest = json.loads((root / "api/v1/latest.json").read_text(encoding="utf-8"))
+    advertised = latest["endpoints"]["snapshot"]
+    assert advertised.startswith("/api/v1/snapshots/")
+    filename = advertised.rsplit("/", 1)[-1]
+    on_disk = os.listdir(root / "api/v1/snapshots")
+    assert filename in on_disk
+    assert on_disk == [filename]
+
+
+def test_architecture_profile_matches_reseller_prefixed_slug() -> None:
+    profiles = _config().architecture_profiles
+    hit = site_builder.match_architecture_profile(
+        profiles, "deepinfra/qwen/qwen2.5-7b-instruct"
+    )
+    assert hit is not None
+    assert hit.canonical_slug == "qwen/qwen2.5-7b-instruct"
+    hit = site_builder.match_architecture_profile(
+        profiles, "scaleway/meta/llama-3.3-70b-instruct"
+    )
+    assert hit is not None
+    assert hit.canonical_slug == "meta/llama-3.3-70b-instruct"
+    assert (
+        site_builder.match_architecture_profile(profiles, "openai/gpt-4o") is None
+    )
+
+
+def test_simulator_payload_attaches_arch_to_reseller_listing() -> None:
+    reseller = ModelSpec(
+        "deepinfra/qwen/qwen2.5-7b-instruct",
+        "Qwen2.5 7B Instruct (DeepInfra)",
+        "DeepInfra",
+        "litellm",
+        0.05,
+        0.12,
+        None,
+        32768,
+        8192,
+    )
+    snapshot = _snapshot(models=(reseller,))
+    payload = site_builder.simulator_payload(snapshot, _config())
+    (entry,) = payload["models"]  # type: ignore[assignment]
+    assert entry["arch"] is not None
+    assert entry["params_b"] == pytest.approx(7.6)
+
+
+def test_calculator_query_resolves_provider_qualified_live_id() -> None:
+    abliterated = ModelSpec(
+        "abliteration/abliterated-model",
+        "Abliterated Model",
+        "Abliteration",
+        "litellm",
+        0.10,
+        0.20,
+        None,
+        8192,
+        1024,
+    )
+    gpt4o = ModelSpec(
+        "gpt-4o",
+        "GPT-4o",
+        "OpenAI",
+        "litellm",
+        2.5,
+        10.0,
+        1.25,
+        128000,
+        16384,
+    )
+    snapshot = _snapshot(models=(abliterated, gpt4o))
+    config = _config()
+    parsed = site_builder.parse_simulator_query(
+        "?model=openai/gpt-4o", snapshot, config=config
+    )
+    assert parsed.model_slug == "gpt-4o"
+    parsed = site_builder.parse_simulator_query(
+        "?model=gpt-4o", snapshot, config=config
+    )
+    assert parsed.model_slug == "gpt-4o"
+
+
+def test_simulator_payload_keeps_missing_prices_null() -> None:
+    snapshot = _snapshot()
+    payload = site_builder.simulator_payload(snapshot, _config())
+    entries = {entry["slug"]: entry for entry in payload["models"]}  # type: ignore[attr-defined]
+    unpriced = entries["local/unpriced"]
+    assert unpriced["input"] is None
+    assert unpriced["output"] is None
+    page = site_builder.render_calculator_page(snapshot, _config())
+    # the inline script must refuse to price an unpriced model (no $0 output)
+    assert "blended_per_million: null" in page
+    assert "Pricing unavailable" in page
+    # and must resolve a provider-qualified ?model= through its tail
+    assert 'param.split("/").pop()' in page
 
 
 def test_config_rejects_insecure_or_inconsistent_values() -> None:

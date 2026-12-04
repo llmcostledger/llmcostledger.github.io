@@ -8,10 +8,11 @@ disappeared is a deprecation and a model that appeared is an addition.
 
 Every comparison is order-independent: the output is sorted by canonical slug,
 then by field name, so two runs over the same data produce identical tuples.
-Prices are only compared when both sides define them; a model that gains or
-loses a price is not a price change and is left to the normalizer's alias
-merge. Percentages are the signed relative change (new - old) / old, so
--0.4 is a 40 percent drop and 0.2 is a 20 percent hike.
+A price that appears or disappears (one side is None) is a price change too:
+it is recorded with ``change_ratio`` None, because no relative change exists
+for a transition to or from an undeclared price. Percentages are the signed
+relative change (new - old) / old, so -0.4 is a 40 percent drop and 0.2 is a
+20 percent hike.
 """
 
 from __future__ import annotations
@@ -130,7 +131,25 @@ def diff_snapshots(
         for field in PRICE_FIELDS:
             old_value = _field_value(old_spec, field)
             new_value = _field_value(new_spec, field)
-            if old_value is None or new_value is None or old_value == new_value:
+            if old_value == new_value:
+                continue
+            if old_value is None or new_value is None:
+                # A price appearing or disappearing is a genuine change, but
+                # it has no relative change: record it with a None ratio
+                # instead of dropping it (or dividing by None).
+                price_changes.append(
+                    PriceChange(
+                        canonical_slug=slug,
+                        field=field,
+                        old_value=(
+                            None if old_value is None else float(old_value)
+                        ),
+                        new_value=(
+                            None if new_value is None else float(new_value)
+                        ),
+                        change_ratio=None,
+                    )
+                )
                 continue
             ratio = _relative_change(float(old_value), float(new_value))
             price_changes.append(
@@ -218,7 +237,10 @@ def render_changelog(diff: LedgerDiff) -> str:
         lines.append("- no changes")
         return "\n".join(lines) + "\n"
     for change in diff.price_changes:
-        label = "price_drop" if change.change_ratio < 0 else "price_hike"
+        if change.change_ratio is None:
+            label = "price_set" if change.old_value is None else "price_removed"
+        else:
+            label = "price_drop" if change.change_ratio < 0 else "price_hike"
         lines.append(
             f"- {label} {change.canonical_slug} {change.field}: "
             f"{_format_number(change.old_value)} -> {_format_number(change.new_value)} "

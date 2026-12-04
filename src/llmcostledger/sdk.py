@@ -24,6 +24,7 @@ from . import breakeven, io_guard, pricing, site_builder, sources, vram
 from .canonical import canonical_dumpb
 from .errors import BoundedIOError, CostLedgerError, SdkError
 from .models import DailySnapshot, ModelSpec
+from .normalizer import canonical_slug as _canonical_slug
 
 DEFAULT_LATEST_URL = "https://llmcostledger.github.io/api/v1/latest.json"
 DEFAULT_SITE_URL = "https://llmcostledger.github.io"
@@ -190,11 +191,14 @@ def default_site_config() -> site_builder.SiteBuildConfig:
 
 
 def bundled_architecture(canonical_slug: str) -> site_builder.ArchitectureProfile | None:
-    """Architecture profile bundled for a canonical slug, or None."""
-    for profile in default_architectures():
-        if profile.canonical_slug == canonical_slug:
-            return profile
-    return None
+    """Architecture profile bundled for a canonical slug, or None.
+
+    Matches the way the site builder does: exact slug, then the model tail,
+    so a reseller-prefixed live slug still finds its base model's profile.
+    """
+    return site_builder.match_architecture_profile(
+        default_architectures(), canonical_slug
+    )
 
 
 def default_cache_path() -> Path:
@@ -266,9 +270,25 @@ def find_model(snapshot: DailySnapshot, identifier: str) -> ModelSpec:
     for spec in snapshot.models:
         if spec.canonical_slug == needle:
             return spec
+    # A feed-form identifier (``meta-llama/llama-3.3-70b-instruct``) resolves
+    # through the same canonicalization the normalizer applies to feeds.
+    canonical = _canonical_slug(needle)
+    if canonical != needle:
+        for spec in snapshot.models:
+            if spec.canonical_slug == canonical:
+                return spec
     for spec in snapshot.models:
         if folded in {alias.casefold() for alias in spec.aliases}:
             return spec
+    # A provider-qualified seed-style identifier (``meta/llama-3.1-8b-instruct``)
+    # names the same base model the live catalog lists under its bare slug:
+    # match the model tail exactly before falling back to suffix matching, so
+    # the primary record wins over a reseller listing that merely ends alike.
+    if "/" in needle:
+        tail = needle.rsplit("/", 1)[-1]
+        for spec in snapshot.models:
+            if spec.canonical_slug == tail:
+                return spec
     for spec in snapshot.models:
         if spec.canonical_slug.casefold().endswith("/" + folded):
             return spec
