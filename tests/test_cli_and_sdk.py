@@ -406,26 +406,76 @@ def test_vram_report_rejects_unknown_quantization() -> None:
 
 
 def test_breakeven_report_matches_engine() -> None:
-    spec = _spec()
-    offer = sdk.default_gpu_options()[1]
+    spec = _spec(
+        "meta/llama-3.3-70b-instruct",
+        input_cost=0.59,
+        output_cost=0.79,
+        cache_cost=0.295,
+    )
+    offer = sdk.default_gpu_options()[0]
+    profile = sdk.bundled_architecture(spec.canonical_slug)
+    assert profile is not None
     report = sdk.breakeven_report(
         spec,
         offer,
-        daily_token_volume=200_000_000.0,
-        cache_hit_rate=0.1,
+        daily_token_volume=50_000_000.0,
     )
     expected = breakeven.break_even(
         spec,
         offer.to_offer(),
-        daily_token_volume=200_000_000.0,
-        cache_hit_rate=0.1,
+        daily_token_volume=50_000_000.0,
         gpu_hours_per_day=24.0,
+        quantization="fp16",
+        context_tokens=8192,
+        architecture=profile.architecture,
+        parameter_count_billions=profile.parameter_count_billions,
     )
     assert report["daily_gpu_cost_usd"] == expected.daily_gpu_cost_usd
     assert report["daily_api_cost_usd"] == expected.daily_api_cost_usd
     assert report["break_even_daily_tokens"] == expected.break_even_daily_tokens
+    assert report["required_vram_gib"] == expected.required_vram_gib
+    assert report["min_gpus"] == expected.min_gpus
+    assert report["cheaper"] == expected.cheaper
     assert report["self_host_cheaper"] == breakeven.is_self_host_cheaper(expected)
-    assert report["daily_gpu_cost_usd"] == round(offer.hourly_usd * 24.0, 6)
+    # fp16 at 8192 ctx needs 134.13 GiB: six 24 GiB cards at $0.44/h
+    assert report["required_vram_gib"] == pytest.approx(134.13, abs=0.01)
+    assert report["min_gpus"] == 6
+    assert report["daily_gpu_cost_usd"] == 63.36
+
+
+def test_breakeven_report_gpt4o_is_api_only() -> None:
+    report = sdk.breakeven_report(
+        _spec(),
+        sdk.default_gpu_options()[0],
+        daily_token_volume=100_000_000.0,
+    )
+    assert report["cheaper"] == "api_only"
+    assert report["daily_gpu_cost_usd"] is None
+    assert report["monthly_gpu_cost_usd"] is None
+    assert report["required_vram_gib"] is None
+    assert report["min_gpus"] is None
+    assert report["break_even_daily_tokens"] is None
+    assert report["self_host_cheaper"] is None
+    assert report["verdict"].startswith("API-only")
+    assert report["daily_api_cost_usd"] is not None
+
+
+def test_breakeven_report_llama_verdict_flips_with_volume() -> None:
+    snapshot = sdk.load_seed_snapshot()
+    spec = sdk.find_model(snapshot, "meta/llama-3.3-70b-instruct")
+    offer = sdk.default_gpu_options()[0]
+
+    at_50m = sdk.breakeven_report(spec, offer, daily_token_volume=50_000_000.0)
+    assert at_50m["min_gpus"] == 6
+    assert at_50m["daily_gpu_cost_usd"] == 63.36
+    assert at_50m["daily_api_cost_usd"] == 32.0
+    assert at_50m["cheaper"] == "hosted_api"
+
+    at_100m = sdk.breakeven_report(spec, offer, daily_token_volume=100_000_000.0)
+    assert at_100m["daily_gpu_cost_usd"] == 63.36
+    assert at_100m["daily_api_cost_usd"] == 64.0
+    assert at_100m["cheaper"] == "self_host"
+    assert "6 x RTX 4090" in at_100m["verdict"]
 
 
 def test_breakeven_report_rejects_more_than_a_day() -> None:
@@ -832,8 +882,13 @@ def test_cli_breakeven_json_matches_sdk(capsys: pytest.CaptureFixture[str]) -> N
 def test_cli_breakeven_text_verdict(capsys: pytest.CaptureFixture[str]) -> None:
     assert cli.main(["breakeven", "--model", "gpt-4o"]) == 0
     out = capsys.readouterr().out
-    assert "daily gpu cost:" in out
-    assert "break-even daily tokens:" in out
+    assert "daily gpu cost: n/a" in out
+    assert "break-even daily tokens: n/a" in out
+    assert (
+        "verdict: API-only (no published architecture profile; "
+        "self-hosting cannot be evaluated)"
+    ) in out
+    assert "verdict: self-host" not in out
 
 
 def test_cli_breakeven_unknown_gpu_lists_ids(
@@ -859,7 +914,7 @@ def test_cli_breakeven_custom_rental_is_used(
         [
             "breakeven",
             "--model",
-            "gpt-4o",
+            "meta/llama-3.1-8b-instruct",
             "--hourly-usd",
             "0.5",
             "--vram-gib",
@@ -871,7 +926,142 @@ def test_cli_breakeven_custom_rental_is_used(
     ) == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["gpu"]["name"] == "L40S"
+    assert payload["min_gpus"] == 1
     assert payload["daily_gpu_cost_usd"] == 12.0
+
+
+def test_cli_breakeven_llama_json_parity(capsys: pytest.CaptureFixture[str]) -> None:
+    base = [
+        "breakeven",
+        "--model",
+        "meta/llama-3.3-70b-instruct",
+        "--gpu",
+        "rtx-4090",
+        "--quant",
+        "fp16",
+        "--context",
+        "8192",
+        "--json",
+    ]
+    assert cli.main([*base, "--daily-tokens", "50000000"]) == 0
+    at_50m = json.loads(capsys.readouterr().out)
+    assert at_50m["required_vram_gib"] == pytest.approx(134.13, abs=0.01)
+    assert at_50m["min_gpus"] == 6
+    assert at_50m["daily_gpu_cost_usd"] == 63.36
+    assert at_50m["daily_api_cost_usd"] == 32.0
+    assert at_50m["cheaper"] == "hosted_api"
+
+    assert cli.main([*base, "--daily-tokens", "100000000"]) == 0
+    at_100m = json.loads(capsys.readouterr().out)
+    assert at_100m["daily_gpu_cost_usd"] == 63.36
+    assert at_100m["daily_api_cost_usd"] == 64.0
+    assert at_100m["cheaper"] == "self_host"
+
+
+def test_cli_breakeven_llama_text_verdict(capsys: pytest.CaptureFixture[str]) -> None:
+    assert cli.main(
+        [
+            "breakeven",
+            "--model",
+            "meta/llama-3.3-70b-instruct",
+            "--gpu",
+            "rtx-4090",
+            "--daily-tokens",
+            "100000000",
+        ]
+    ) == 0
+    out = capsys.readouterr().out
+    assert "required vram: 134.13 GiB" in out
+    assert "gpu count: 6 x RTX 4090" in out
+    assert "daily gpu cost: $63.36" in out
+    assert "daily api cost: $64" in out
+    assert "verdict: self-host (6 x RTX 4090)" in out
+
+
+def test_cli_breakeven_int4_needs_fewer_gpus(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert cli.main(
+        [
+            "breakeven",
+            "--model",
+            "meta/llama-3.3-70b-instruct",
+            "--gpu",
+            "rtx-4090",
+            "--quant",
+            "int4",
+            "--json",
+        ]
+    ) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["min_gpus"] == 2
+    assert payload["daily_gpu_cost_usd"] == 21.12
+
+
+def _snapshot_file(tmp_path: Path, *specs: ModelSpec) -> Path:
+    models = [
+        {
+            "canonical_slug": spec.canonical_slug,
+            "display_name": spec.display_name,
+            "provider": spec.provider,
+            "source": spec.source,
+            "input_cost_per_million_usd": spec.input_cost_per_million_usd,
+            "output_cost_per_million_usd": spec.output_cost_per_million_usd,
+            "cache_read_cost_per_million_usd": spec.cache_read_cost_per_million_usd,
+            "max_input_tokens": spec.max_input_tokens,
+            "max_output_tokens": spec.max_output_tokens,
+            "aliases": list(spec.aliases),
+        }
+        for spec in specs
+    ]
+    payload = {
+        "as_of_date": "2025-06-01",
+        "snapshot_id": "test-2025-06-01",
+        "models": models,
+    }
+    return _write_json(tmp_path / "snapshot.json", payload)
+
+
+def test_cli_breakeven_unpriced_model(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = _snapshot_file(tmp_path, _spec("acme/unpriced", input_cost=None))
+    assert cli.main(
+        ["breakeven", "--model", "acme/unpriced", "--snapshot", str(path), "--json"]
+    ) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["cheaper"] == "pricing_unavailable"
+    assert payload["daily_api_cost_usd"] is None
+    assert payload["daily_gpu_cost_usd"] is None
+
+    assert cli.main(
+        ["breakeven", "--model", "acme/unpriced", "--snapshot", str(path)]
+    ) == 0
+    out = capsys.readouterr().out
+    assert "daily api cost: n/a" in out
+    assert "verdict: pricing unavailable" in out
+    assert "$0" not in out
+
+
+def test_cli_breakeven_free_model_is_zero_not_na(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    free = _spec("openrouter/free", input_cost=0.0, output_cost=0.0, cache_cost=None)
+    path = _snapshot_file(tmp_path, free)
+    assert cli.main(
+        ["breakeven", "--model", "openrouter/free", "--snapshot", str(path), "--json"]
+    ) == 0
+    payload = json.loads(capsys.readouterr().out)
+    # a genuine $0 price computes to a $0.00 API cost, never n/a
+    assert payload["daily_api_cost_usd"] == 0.0
+    assert payload["cheaper"] == "api_only"
+
+    assert cli.main(
+        ["breakeven", "--model", "openrouter/free", "--snapshot", str(path)]
+    ) == 0
+    out = capsys.readouterr().out
+    assert "daily api cost: $0" in out
+    assert "daily api cost: n/a" not in out
 
 
 # ---------------------------------------------------------------- CLI: diff

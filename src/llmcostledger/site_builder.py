@@ -552,31 +552,29 @@ def simulate(
 
     # A model that does not fit on one GPU needs several: the honest
     # comparison rents the smallest whole number of GPUs that holds it.
-    gpu_count = 1
-    if total_gib is not None and float(gpu.vram_gib) > 0:
-        gpu_count = max(1, math.ceil(total_gib / float(gpu.vram_gib)))
-
+    # breakeven.break_even works that count out from the same VRAM
+    # estimate, so the engine and this simulator cannot disagree.
     note: str | None = None
     daily_gpu: float | None = None
     daily_api: float | None = None
     break_even_tokens: float | None = None
     self_host_cheaper: bool | None = None
-    offer = gpu.to_offer()
-    if gpu_count > 1:
-        offer = breakeven.GpuRentalOffer(
-            name=f"{gpu_count} x {offer.name}",
-            hourly_usd=offer.hourly_usd * gpu_count,
-            vram_gib=offer.vram_gib * gpu_count,
-        )
+    gpu_count = 1
     try:
         economics = breakeven.break_even(
             spec,
-            offer,
+            gpu.to_offer(),
             daily_token_volume=volume,
             input_token_share=defaults.input_token_share,
             cache_hit_rate=defaults.cache_hit_rate,
             retry_rate=defaults.retry_rate,
             gpu_hours_per_day=defaults.gpu_hours_per_day,
+            quantization=quantization,
+            context_tokens=context_tokens,
+            architecture=profile.architecture if profile is not None else None,
+            parameter_count_billions=(
+                profile.parameter_count_billions if profile is not None else None
+            ),
         )
     except BreakEvenError as exc:
         note = f"break-even undefined: {exc}"
@@ -584,7 +582,20 @@ def simulate(
         daily_gpu = economics.daily_gpu_cost_usd
         daily_api = economics.daily_api_cost_usd
         break_even_tokens = economics.break_even_daily_tokens
-        self_host_cheaper = breakeven.is_self_host_cheaper(economics)
+        if economics.min_gpus is not None:
+            gpu_count = economics.min_gpus
+            self_host_cheaper = breakeven.is_self_host_cheaper(economics)
+        if (
+            profile is not None
+            and economics.break_even_daily_tokens is None
+            and economics.cheaper == "hosted_api"
+        ):
+            # A zero API price has no finite break-even volume; that is
+            # recorded, not hidden.
+            note = (
+                "the API price is zero, so no finite break-even volume "
+                "exists; the hosted API is cheaper at every volume"
+            )
 
     if profile is None:
         # No declared architecture means the weights are not published
@@ -1818,7 +1829,12 @@ def render_rss_feed(
         summary = "No price or context changes in this snapshot."
     else:
         summary = "First snapshot in the series."
-    title = f"Snapshot {snapshot.snapshot_id}: {len(snapshot.models)} models priced"
+    total_models = len(snapshot.models)
+    priced_models = sum(1 for model in snapshot.models if has_api_price(model))
+    title = (
+        f"Snapshot {snapshot.snapshot_id}: {total_models} models tracked "
+        f"({priced_models} fully priced)"
+    )
     link = absolute_url(config, f"/changelog/#{snapshot.snapshot_id}")
     entries.append(
         "    <item>\n"

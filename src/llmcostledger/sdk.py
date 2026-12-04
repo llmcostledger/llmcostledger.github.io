@@ -374,6 +374,28 @@ def vram_report(
     }
 
 
+def _breakeven_verdict(result: Any, gpu_name: str) -> str:
+    """Human-readable verdict sentence, worded like the site calculator."""
+    if result.cheaper == "pricing_unavailable":
+        return (
+            "Pricing unavailable: no published API price for this model, "
+            "so no cost comparison can be made."
+        )
+    if result.cheaper == "api_only":
+        return (
+            "API-only: no published architecture profile for this model, "
+            "so self-hosting cannot be evaluated."
+        )
+    if result.cheaper == "self_host":
+        if result.min_gpus is not None and result.min_gpus > 1:
+            return (
+                f"Self-hosting on {result.min_gpus} x {gpu_name} is cheaper "
+                "at this volume."
+            )
+        return "Self-hosting is cheaper at this volume."
+    return "The hosted API is cheaper at this volume."
+
+
 def breakeven_report(
     spec: ModelSpec,
     offer: site_builder.GpuOption,
@@ -383,8 +405,17 @@ def breakeven_report(
     cache_hit_rate: float = 0.0,
     retry_rate: float = 0.0,
     gpu_hours_per_day: float = 24.0,
+    quantization: str = "fp16",
+    context_tokens: int = 8192,
 ) -> dict[str, Any]:
-    """Daily API cost against GPU rental cost and the break-even volume."""
+    """Daily API cost against GPU rental cost and the break-even volume.
+
+    The GPU side follows the site calculator: a model with a bundled
+    architecture profile rents the smallest whole GPU count that holds
+    its VRAM footprint; a model without one is API-only and reports no
+    GPU cost.
+    """
+    profile = bundled_architecture(spec.canonical_slug)
     result = breakeven.break_even(
         spec,
         offer.to_offer(),
@@ -393,6 +424,12 @@ def breakeven_report(
         cache_hit_rate=cache_hit_rate,
         retry_rate=retry_rate,
         gpu_hours_per_day=gpu_hours_per_day,
+        quantization=quantization,
+        context_tokens=context_tokens,
+        architecture=profile.architecture if profile is not None else None,
+        parameter_count_billions=(
+            profile.parameter_count_billions if profile is not None else None
+        ),
     )
     return {
         "model": spec.canonical_slug,
@@ -408,11 +445,23 @@ def breakeven_report(
             "input_token_share": input_token_share,
             "cache_hit_rate": cache_hit_rate,
             "retry_rate": retry_rate,
+            "quantization": quantization,
+            "context_tokens": context_tokens,
         },
+        "required_vram_gib": result.required_vram_gib,
+        "min_gpus": result.min_gpus,
         "daily_gpu_cost_usd": result.daily_gpu_cost_usd,
         "daily_api_cost_usd": result.daily_api_cost_usd,
+        "monthly_gpu_cost_usd": result.monthly_gpu_cost_usd,
+        "monthly_api_cost_usd": result.monthly_api_cost_usd,
         "break_even_daily_tokens": result.break_even_daily_tokens,
-        "self_host_cheaper": breakeven.is_self_host_cheaper(result),
+        "cheaper": result.cheaper,
+        "verdict": _breakeven_verdict(result, offer.name),
+        "self_host_cheaper": (
+            None
+            if result.cheaper in ("api_only", "pricing_unavailable")
+            else breakeven.is_self_host_cheaper(result)
+        ),
     }
 
 

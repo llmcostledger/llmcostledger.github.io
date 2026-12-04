@@ -67,13 +67,24 @@ class VramEstimate:
 
 @dataclass(frozen=True)
 class BreakEvenResult:
-    """GPU rental vs API break-even result."""
+    """GPU rental vs API break-even result.
+
+    A cost field is None when that side cannot be priced: an unpriced
+    model has no API cost, and a model without a published architecture
+    profile has no GPU cost. ``cheaper`` is one of "self_host",
+    "hosted_api", "api_only" or "pricing_unavailable".
+    """
 
     canonical_slug: str
     daily_token_volume: float
-    daily_gpu_cost_usd: float
-    daily_api_cost_usd: float
-    break_even_daily_tokens: float
+    daily_gpu_cost_usd: float | None
+    daily_api_cost_usd: float | None
+    break_even_daily_tokens: float | None
+    required_vram_gib: float | None = None
+    min_gpus: int | None = None
+    monthly_gpu_cost_usd: float | None = None
+    monthly_api_cost_usd: float | None = None
+    cheaper: str = "hosted_api"
 
 
 @dataclass(frozen=True)

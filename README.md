@@ -43,16 +43,23 @@ Python 3.11 or newer. `dependencies = []` in `pyproject.toml`;
 llmcostledger calc --model openai/gpt-4o --input-tokens 8000 --output-tokens 500
 llmcostledger calc --model openai/gpt-4o --cache-hit-rate 0.6 --retry-rate 0.05
 llmcostledger vram --model meta/llama-3.3-70b-instruct --quantization int4 --context 8192
-llmcostledger breakeven --model openai/gpt-4o --daily-tokens 100000000 --gpu a100-80gb
+llmcostledger breakeven --model meta/llama-3.3-70b-instruct --daily-tokens 100000000 --gpu rtx-4090 --quant fp16 --context 8192
 llmcostledger list --json
 llmcostledger diff --previous old_snapshot.json --current new_snapshot.json
 llmcostledger build-site --snapshot data/latest_snapshot.json --output _site
 llmcostledger verify --snapshot data/latest_snapshot.json
 ```
 
-Every command accepts `--snapshot path.json` to read a specific snapshot instead
-of the bundled seed. Typed failures exit 1 with a message on stderr; usage errors
-exit 2.
+Every command except `diff` accepts `--snapshot path.json` to read a specific
+snapshot instead of the bundled seed; `diff` takes `--previous` and `--current`
+snapshot files instead. Typed failures exit 1 with a message on stderr; usage
+errors exit 2.
+
+`breakeven` prices the smallest whole GPU count that holds the model at the
+requested `--quant` and `--context`, exactly like the site calculator. A model
+with no published architecture profile (for example `openai/gpt-4o`) has no
+self-hosting side to price: the command reports it as API-only rather than
+inventing a one-GPU cost.
 
 ## Python SDK
 
@@ -89,7 +96,9 @@ every deploy, so the published JSON API and the pages never disagree.
 
 Per-model JSON lives at `api/v1/models/<file_slug>.json`, where `<file_slug>`
 is the sanitized file segment for the model, not the raw canonical slug:
-`openai/gpt-4o` is served from `api/v1/models/openai-gpt-4o.json`. The
+the live catalog's GPT-4o record `gpt-4o` is served from
+`api/v1/models/gpt-4o.json`, and the seed catalog's `openai/gpt-4o` from
+`api/v1/models/openai-gpt-4o.json`. The
 `endpoints.model_template` value in `latest.json` uses the same `{file_slug}`
 placeholder, and each record in `latest.json` carries its exact `urls.json`
 path, so consumers never need to guess the mapping.
@@ -126,7 +135,7 @@ The sync job reads the two public price feeds with a 16 MB byte cap and a 30 s
 timeout each, merges them through the alias resolver (LiteLLM wins on a
 conflict), and runs the anomaly quarantine. The quarantine blocks a snapshot when
 the model count drops by more than 35%, when the median input price across the
-models present in both snapshots moves by a factor of more than 10, or when any
+models present in both snapshots increases by a factor of more than 10, or when any
 matched model's input price drops by more than 35%, unless the manual run sets
 `force_override`.
 
@@ -161,7 +170,7 @@ commit, so a rollback is a revert rather than a repair.
 
 - **Pages.** Deployments are listed under the `github-pages` environment, which
   keeps the previous one. To roll back: `git revert <data commit>` and push, which
-  redeploys, or run `gh workflow run deploy_pages.yml --ref <previous-sha>`.
+  redeploys, or run `gh workflow run deploy_pages.yml --ref <branch-or-tag>`.
 - **Snapshot data.** Every accepted snapshot keeps its predecessor in
   `data/previous_snapshot.json`. Reverting the data commit restores both files.
 - **PyPI.** Published versions are immutable. Fix forward with a higher patch

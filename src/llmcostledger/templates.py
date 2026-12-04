@@ -213,13 +213,16 @@ SIMULATOR_SCRIPT = """
 
   function breakEven(model, gpu, hours, volume, inputShare, cacheHit, retries) {
     var perMillion = cost(model, cacheHit, retries, inputShare, 0, 0).blended_per_million;
-    if (!(perMillion > 0)) { return null; }
+    if (perMillion === null || perMillion === undefined) { return null; }
     var perToken = perMillion / 1e6;
     var dailyGpu = gpu.hourly * hours;
     return {
       daily_gpu_usd: dailyGpu,
       daily_api_usd: volume * perToken,
-      break_even_daily_tokens: dailyGpu / perToken
+      // A genuine $0 price is priced, not missing: the daily API cost
+      // computes to $0.00, and only the break-even volume is undefined
+      // because the API side costs $0 at every volume.
+      break_even_daily_tokens: perMillion > 0 ? dailyGpu / perToken : null
     };
   }
 
@@ -329,7 +332,8 @@ SIMULATOR_SCRIPT = """
     var gpuDayTotal = (economics && memory)
       ? economics.daily_gpu_usd * gpuCount
       : null;
-    var breakEvenTotal = (economics && memory)
+    var breakEvenTotal = (economics && memory
+        && economics.break_even_daily_tokens !== null)
       ? economics.break_even_daily_tokens * gpuCount
       : null;
 

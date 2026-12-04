@@ -163,6 +163,63 @@ def test_calculator_query_rejects_bad_values() -> None:
         )
 
 
+def test_calculator_free_model_price_is_zero_not_null() -> None:
+    free = ModelSpec(
+        canonical_slug="openrouter/free",
+        display_name="Free Router",
+        provider="OpenRouter",
+        source="openrouter",
+        input_cost_per_million_usd=0.0,
+        output_cost_per_million_usd=0.0,
+        cache_read_cost_per_million_usd=None,
+        max_input_tokens=8192,
+        max_output_tokens=1024,
+    )
+    snapshot = _snapshot((free, UNPRICED))
+    page = site_builder.render_calculator_page(snapshot, _config())
+    blob = page.split('<script type="application/json" id="sim-data">', 1)[1]
+    payload = json.loads(blob.split("</script>", 1)[0])
+    by_slug = {model["slug"]: model for model in payload["models"]}
+    # a genuine $0 price stays numeric 0 in the data the script reads,
+    # so the daily API cost can render $0.00; a missing price stays null
+    assert by_slug["openrouter/free"]["input"] == 0.0
+    assert by_slug["openrouter/free"]["output"] == 0.0
+    assert by_slug["local/unpriced"]["input"] is None
+    assert by_slug["local/unpriced"]["output"] is None
+    # and the script itself only treats null/undefined as unpriced
+    assert "perMillion === null" in page
+    assert "break_even_daily_tokens: perMillion > 0" in page
+
+
+def test_simulator_free_model_reports_zero_api_cost() -> None:
+    free_qwen = ModelSpec(
+        canonical_slug="qwen/qwen2.5-7b-instruct",
+        display_name="Free Qwen",
+        provider="Qwen",
+        source="openrouter",
+        input_cost_per_million_usd=0.0,
+        output_cost_per_million_usd=0.0,
+        cache_read_cost_per_million_usd=None,
+        max_input_tokens=32768,
+        max_output_tokens=8192,
+    )
+    snapshot = _snapshot((free_qwen,))
+    result = site_builder.simulate(
+        snapshot,
+        "qwen/qwen2.5-7b-instruct",
+        quantization="int4",
+        context_tokens=8192,
+        gpu_id="rtx-4090",
+        daily_token_volume=100_000_000.0,
+        config=_config(),
+    )
+    assert result.daily_api_cost_usd == 0.0
+    assert result.daily_gpu_cost_usd is not None
+    assert result.break_even_daily_tokens is None
+    assert result.self_host_cheaper is False
+    assert result.note is not None and "zero" in result.note
+
+
 def test_calculator_simulates_cost_vram_kv_and_break_even() -> None:
     snapshot = _snapshot()
     config = _config()
@@ -344,6 +401,15 @@ def test_feed_is_valid_rss_with_rfc822_dates() -> None:
     self_link = channel.find("{http://www.w3.org/2005/Atom}link")
     assert self_link is not None
     assert self_link.get("href") == SITE_URL + "/feed.xml"
+
+
+def test_feed_counts_tracked_and_fully_priced_models() -> None:
+    # the default snapshot holds two priced models and one unpriced one:
+    # the feed must not claim all three are priced
+    snapshot = _snapshot()
+    feed = site_builder.render_rss_feed(snapshot, _config())
+    assert "3 models tracked (2 fully priced)" in feed
+    assert "3 models priced" not in feed
 
 
 def test_feed_escapes_markup_in_titles() -> None:

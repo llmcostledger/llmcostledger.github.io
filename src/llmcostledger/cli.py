@@ -186,6 +186,10 @@ def _resolve_gpu(args: argparse.Namespace) -> site_builder.GpuOption:
     return options[args.gpu]
 
 
+def _money_or_na(value: float | None) -> str:
+    return "n/a" if value is None else _money(value)
+
+
 def _cmd_breakeven(args: argparse.Namespace) -> int:
     snapshot = _load_snapshot(args.snapshot)
     spec = _resolve_spec(snapshot, args.model)
@@ -198,6 +202,8 @@ def _cmd_breakeven(args: argparse.Namespace) -> int:
         cache_hit_rate=args.cache_hit_rate,
         retry_rate=args.retry_rate,
         gpu_hours_per_day=args.hours_per_day,
+        quantization=args.quant,
+        context_tokens=args.context,
     )
     if args.json:
         _emit_json(report)
@@ -209,11 +215,39 @@ def _cmd_breakeven(args: argparse.Namespace) -> int:
         f"{report['gpu']['hours_per_day']} h/day"
     )
     print(f"daily tokens: {report['workload']['daily_token_volume']:,.0f}")
-    print(f"daily gpu cost: {_money(report['daily_gpu_cost_usd'])}")
-    print(f"daily api cost: {_money(report['daily_api_cost_usd'])}")
-    print(f"break-even daily tokens: {report['break_even_daily_tokens']:,.0f}")
-    verdict = "self-host" if report["self_host_cheaper"] else "api"
-    print(f"cheaper at this volume: {verdict}")
+    required = report["required_vram_gib"]
+    print(
+        "required vram: "
+        + ("n/a" if required is None else f"{required:.2f} GiB")
+    )
+    min_gpus = report["min_gpus"]
+    print(
+        "gpu count: "
+        + ("n/a" if min_gpus is None else f"{min_gpus} x {report['gpu']['name']}")
+    )
+    print(f"daily gpu cost: {_money_or_na(report['daily_gpu_cost_usd'])}")
+    print(f"daily api cost: {_money_or_na(report['daily_api_cost_usd'])}")
+    break_even = report["break_even_daily_tokens"]
+    print(
+        "break-even daily tokens: "
+        + ("n/a" if break_even is None else f"{break_even:,.0f}")
+    )
+    cheaper = report["cheaper"]
+    if cheaper == "self_host":
+        verdict = f"self-host ({min_gpus} x {report['gpu']['name']})"
+    elif cheaper == "hosted_api":
+        verdict = "hosted API"
+    elif cheaper == "api_only":
+        verdict = (
+            "API-only (no published architecture profile; "
+            "self-hosting cannot be evaluated)"
+        )
+    else:
+        verdict = (
+            "pricing unavailable (no published API price for this model, "
+            "so no cost comparison can be made)"
+        )
+    print(f"verdict: {verdict}")
     return 0
 
 
@@ -359,6 +393,14 @@ def build_parser() -> argparse.ArgumentParser:
     be.add_argument("--hourly-usd", type=float, help="override the hourly rental rate")
     be.add_argument("--vram-gib", type=float, help="required with --hourly-usd")
     be.add_argument("--hours-per-day", type=float, default=24.0)
+    be.add_argument(
+        "--quant", choices=("fp16", "int8", "int4"), default="fp16",
+        help="weight quantization for the VRAM footprint",
+    )
+    be.add_argument(
+        "--context", type=int, default=8192,
+        help="context tokens for the VRAM footprint",
+    )
     be.add_argument("--cache-hit-rate", type=float, default=0.0)
     be.add_argument("--retry-rate", type=float, default=0.0)
     be.add_argument("--input-share", type=float, default=0.75)

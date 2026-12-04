@@ -304,16 +304,27 @@ def _offer(hourly: float = 2.0, vram_gib: float = 24.0) -> breakeven.GpuRentalOf
 
 def test_daily_gpu_cost_is_hourly_rate_times_hours() -> None:
     result = breakeven.break_even(
-        _spec(), _offer(), daily_token_volume=10_000_000, gpu_hours_per_day=12.0
+        _spec(),
+        _offer(),
+        daily_token_volume=10_000_000,
+        gpu_hours_per_day=12.0,
+        architecture=_arch(),
+        parameter_count_billions=7.0,
     )
 
+    assert result.min_gpus == 1
     assert result.daily_gpu_cost_usd == pytest.approx(24.0)
 
 
 def test_break_even_volume_solves_both_sides_equal() -> None:
     spec = _spec(input_cost=1.0, output_cost=2.0, cache_cost=0.1)
     result = breakeven.break_even(
-        spec, _offer(), daily_token_volume=10_000_000, input_token_share=0.75
+        spec,
+        _offer(),
+        daily_token_volume=10_000_000,
+        input_token_share=0.75,
+        architecture=_arch(),
+        parameter_count_billions=7.0,
     )
     blended = 0.75 * 1.0 + 0.25 * 2.0
     expected_tokens = 48.0 / (blended / 1_000_000)
@@ -324,6 +335,8 @@ def test_break_even_volume_solves_both_sides_equal() -> None:
         _offer(),
         daily_token_volume=expected_tokens,
         input_token_share=0.75,
+        architecture=_arch(),
+        parameter_count_billions=7.0,
     )
     assert at_break_even.daily_api_cost_usd == pytest.approx(
         at_break_even.daily_gpu_cost_usd
@@ -344,31 +357,178 @@ def test_self_host_is_cheaper_above_break_even() -> None:
     break_even = 48.0 / ((0.75 * 1.0 + 0.25 * 2.0) / 1_000_000)
 
     above = breakeven.break_even(
-        spec, _offer(), daily_token_volume=break_even * 2, input_token_share=0.75
+        spec,
+        _offer(),
+        daily_token_volume=break_even * 2,
+        input_token_share=0.75,
+        architecture=_arch(),
+        parameter_count_billions=7.0,
     )
     below = breakeven.break_even(
-        spec, _offer(), daily_token_volume=break_even / 2, input_token_share=0.75
+        spec,
+        _offer(),
+        daily_token_volume=break_even / 2,
+        input_token_share=0.75,
+        architecture=_arch(),
+        parameter_count_billions=7.0,
     )
 
     assert breakeven.is_self_host_cheaper(above)
     assert not breakeven.is_self_host_cheaper(below)
 
 
-def test_zero_api_price_has_no_break_even() -> None:
-    with pytest.raises(BreakEvenError, match="break-even is undefined"):
-        breakeven.break_even(
-            _spec(input_cost=0.0, output_cost=0.0, cache_cost=0.0),
-            _offer(),
-            daily_token_volume=1000,
-        )
+def test_zero_api_price_is_free_not_undefined() -> None:
+    result = breakeven.break_even(
+        _spec(input_cost=0.0, output_cost=0.0, cache_cost=0.0),
+        _offer(),
+        daily_token_volume=1000,
+        architecture=_arch(),
+        parameter_count_billions=7.0,
+    )
+
+    # a genuine $0 price is a price: the API side costs $0.00, and only
+    # the break-even volume is undefined (the API wins at every volume)
+    assert result.daily_api_cost_usd == 0.0
+    assert result.daily_gpu_cost_usd is not None
+    assert result.break_even_daily_tokens is None
+    assert result.cheaper == "hosted_api"
+    assert not breakeven.is_self_host_cheaper(result)
 
 
 def test_zero_gpu_hours_makes_the_gpu_free() -> None:
     result = breakeven.break_even(
-        _spec(), _offer(), daily_token_volume=1, gpu_hours_per_day=0.0
+        _spec(),
+        _offer(),
+        daily_token_volume=1,
+        gpu_hours_per_day=0.0,
+        architecture=_arch(),
+        parameter_count_billions=7.0,
     )
 
     assert result.daily_gpu_cost_usd == pytest.approx(0.0)
+
+
+def test_closed_weight_model_is_api_only() -> None:
+    result = breakeven.break_even(
+        _spec(), _offer(), daily_token_volume=10_000_000
+    )
+
+    # no architecture profile: no GPU side may be invented
+    assert result.cheaper == "api_only"
+    assert result.daily_gpu_cost_usd is None
+    assert result.monthly_gpu_cost_usd is None
+    assert result.required_vram_gib is None
+    assert result.min_gpus is None
+    assert result.break_even_daily_tokens is None
+    assert result.daily_api_cost_usd is not None and result.daily_api_cost_usd > 0
+    assert not breakeven.is_self_host_cheaper(result)
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [
+        _spec(input_cost=None),
+        _spec(output_cost=None),
+        _spec(input_cost=None, output_cost=None),
+    ],
+)
+def test_unpriced_model_is_pricing_unavailable(spec: ModelSpec) -> None:
+    result = breakeven.break_even(
+        spec,
+        _offer(),
+        daily_token_volume=10_000_000,
+        architecture=_arch(),
+        parameter_count_billions=7.0,
+    )
+
+    # an undeclared price is unknown, never $0, and never compared
+    assert result.cheaper == "pricing_unavailable"
+    assert result.daily_api_cost_usd is None
+    assert result.daily_gpu_cost_usd is None
+    assert result.break_even_daily_tokens is None
+    assert not breakeven.is_self_host_cheaper(result)
+
+
+def _llama_70b_spec() -> ModelSpec:
+    return _spec(
+        slug="meta/llama-3.3-70b-instruct",
+        input_cost=0.59,
+        output_cost=0.79,
+        cache_cost=0.295,
+    )
+
+
+def _llama_70b_arch() -> vram.ModelArchitecture:
+    return vram.ModelArchitecture(
+        num_layers=80,
+        hidden_size=8192,
+        num_attention_heads=64,
+        num_kv_heads=8,
+        head_dim=128,
+    )
+
+
+def test_llama_70b_multi_gpu_parity_at_50m_and_100m() -> None:
+    offer = breakeven.GpuRentalOffer(name="RTX 4090", hourly_usd=0.44, vram_gib=24.0)
+
+    at_50m = breakeven.break_even(
+        _llama_70b_spec(),
+        offer,
+        daily_token_volume=50_000_000,
+        quantization="fp16",
+        context_tokens=8192,
+        architecture=_llama_70b_arch(),
+        parameter_count_billions=70.6,
+    )
+    assert at_50m.required_vram_gib == pytest.approx(134.13, abs=0.01)
+    assert at_50m.min_gpus == 6
+    assert at_50m.daily_gpu_cost_usd == pytest.approx(63.36)
+    assert at_50m.daily_api_cost_usd == pytest.approx(32.0)
+    assert at_50m.monthly_gpu_cost_usd == pytest.approx(63.36 * 30)
+    assert at_50m.monthly_api_cost_usd == pytest.approx(32.0 * 30)
+    assert at_50m.break_even_daily_tokens == pytest.approx(99_000_000.0)
+    assert at_50m.cheaper == "hosted_api"
+    assert not breakeven.is_self_host_cheaper(at_50m)
+
+    at_100m = breakeven.break_even(
+        _llama_70b_spec(),
+        offer,
+        daily_token_volume=100_000_000,
+        quantization="fp16",
+        context_tokens=8192,
+        architecture=_llama_70b_arch(),
+        parameter_count_billions=70.6,
+    )
+    assert at_100m.daily_gpu_cost_usd == pytest.approx(63.36)
+    assert at_100m.daily_api_cost_usd == pytest.approx(64.0)
+    assert at_100m.cheaper == "self_host"
+    assert breakeven.is_self_host_cheaper(at_100m)
+
+
+def test_llama_70b_int4_needs_fewer_gpus() -> None:
+    offer = breakeven.GpuRentalOffer(name="RTX 4090", hourly_usd=0.44, vram_gib=24.0)
+    result = breakeven.break_even(
+        _llama_70b_spec(),
+        offer,
+        daily_token_volume=100_000_000,
+        quantization="int4",
+        context_tokens=8192,
+        architecture=_llama_70b_arch(),
+        parameter_count_billions=70.6,
+    )
+
+    assert result.min_gpus == 2
+    assert result.daily_gpu_cost_usd == pytest.approx(21.12)
+
+
+def test_architecture_and_params_must_come_together() -> None:
+    with pytest.raises(BreakEvenError, match="together"):
+        breakeven.break_even(
+            _spec(),
+            _offer(),
+            daily_token_volume=1000,
+            architecture=_arch(),
+        )
 
 
 @pytest.mark.parametrize("hours", [-1.0, 25.0])
