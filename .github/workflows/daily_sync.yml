@@ -56,6 +56,27 @@ jobs:
       - name: Install the package
         run: python -m pip install --no-deps .
 
+      - name: Reconcile the deployed site
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # A snapshot commit whose deploy dispatch failed leaves the
+          # site serving the previous snapshot while the repository
+          # holds the new one, and nothing else notices: a later run
+          # with unchanged data never dispatches a deploy. Compare the
+          # committed snapshot with the one the site actually serves and
+          # dispatch the deploy when they differ. The probe never fails
+          # this step and never dispatches on a guess: an unreadable
+          # site reports "unknown", which is not a dispatch reason.
+          state=$(python -m llmcostledger.cli deploy-check --snapshot data/latest_snapshot.json --json | python -c "import json, sys; print(json.load(sys.stdin)['state'])" || true)
+          state=${state:-unknown}
+          echo "deploy reconciliation state: $state"
+          if [ "$state" = "stale" ]; then
+            gh workflow run deploy_pages.yml --ref main
+            echo "dispatched deploy_pages so the site matches the committed snapshot"
+          fi
+
       - name: Resolve the run clock
         id: clock
         run: |
@@ -265,7 +286,21 @@ jobs:
         if: steps.commit.outputs.committed == 'true' && steps.sync.outputs.changed == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh workflow run deploy_pages.yml --ref main
+        run: |
+          set -euo pipefail
+          # Two attempts: a transient dispatch failure must not leave a
+          # committed snapshot undeployed. If both attempts fail the
+          # step fails and the Dead-Man's Switch counts the run; the
+          # next run's reconciliation step dispatches the deploy then.
+          for attempt in 1 2; do
+            if gh workflow run deploy_pages.yml --ref main; then
+              exit 0
+            fi
+            echo "deploy dispatch attempt $attempt failed"
+            sleep 10
+          done
+          echo "deploy dispatch failed after 2 attempts" >&2
+          exit 1
 
       - name: Dead-Man's Switch
         if: always()
