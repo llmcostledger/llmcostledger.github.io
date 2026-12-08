@@ -39,6 +39,7 @@ from llmcostledger.quarantine import (
     MEDIAN_OUTPUT_JUMP_METRIC,
     MODEL_COUNT_METRIC,
     PRICE_DROP_METRIC,
+    SOURCE_SUPPLY_METRIC,
     QuarantineDecision,
     QuarantinePolicy,
     describe_report,
@@ -682,6 +683,7 @@ def test_first_snapshot_is_never_quarantined():
     assert decision.report is None
     assert [signal.metric for signal in decision.signals] == [
         MODEL_COUNT_METRIC,
+        SOURCE_SUPPLY_METRIC,
         MEDIAN_JUMP_METRIC,
         MEDIAN_OUTPUT_JUMP_METRIC,
         MEDIAN_CACHE_JUMP_METRIC,

@@ -7,6 +7,11 @@ snapshot in a way that looks like a broken upstream feed, the whole run is
 blocked and nothing is published.
 
 - the model count fell by more than 35 percent;
+- one source lost more than 35 percent of the models it supplied to the
+  previous snapshot (a source-specific outage, truncation or
+  disappearance; the merged model-count signal cannot see this when the
+  source supplies less than the catalog-wide ceiling — one of the two
+  feeds supplies under 5 percent of the catalog);
 - the median price across models present in both snapshots rose by more
   than 10x on any of the input, output or cache-read fields (a unit or
   currency mistake, not a hike);
@@ -52,6 +57,7 @@ from .errors import QuarantineConfigError, QuarantineTrippedError
 from .models import DailySnapshot, ModelSpec, QuarantineReport
 
 MODEL_COUNT_METRIC = "model_count_drop"
+SOURCE_SUPPLY_METRIC = "source_supply_drop"
 MEDIAN_JUMP_METRIC = "median_input_price_jump"
 MEDIAN_OUTPUT_JUMP_METRIC = "median_output_price_jump"
 MEDIAN_CACHE_JUMP_METRIC = "median_cache_read_price_jump"
@@ -67,6 +73,7 @@ _MEDIAN_METRICS = {
 
 _SIGNAL_ORDER = (
     MODEL_COUNT_METRIC,
+    SOURCE_SUPPLY_METRIC,
     MEDIAN_JUMP_METRIC,
     MEDIAN_OUTPUT_JUMP_METRIC,
     MEDIAN_CACHE_JUMP_METRIC,
@@ -87,6 +94,8 @@ class QuarantinePolicy:
     """Thresholds for one quarantine evaluation. All ratios are fractions."""
 
     max_model_drop_ratio: float = 0.35
+    max_source_supply_drop_ratio: float = 0.35
+    min_source_supply_share: float = 0.01
     max_price_drop_ratio: float = 0.35
     max_median_price_jump_ratio: float = 10.0
     max_anomalous_model_ratio: float = 0.05
@@ -97,6 +106,10 @@ class QuarantinePolicy:
 
     def __post_init__(self) -> None:
         _require_ratio("max_model_drop_ratio", self.max_model_drop_ratio)
+        _require_ratio(
+            "max_source_supply_drop_ratio", self.max_source_supply_drop_ratio
+        )
+        _require_ratio("min_source_supply_share", self.min_source_supply_share)
         _require_ratio("max_price_drop_ratio", self.max_price_drop_ratio)
         _require_ratio("max_anomalous_model_ratio", self.max_anomalous_model_ratio)
         _require_ratio("max_anomalous_jump_ratio", self.max_anomalous_jump_ratio)
@@ -394,6 +407,9 @@ def evaluate_quarantine(
         threshold=policy.max_model_drop_ratio,
         tripped=old_count > 0 and model_drop > policy.max_model_drop_ratio,
     )
+    supply_signal, supply_worst = _source_supply_signal(
+        old_models, new_models, policy
+    )
 
     common = sorted(set(old_models) & set(new_models))
     paired_by_field: dict[str, list[tuple[float, float]]] = {
@@ -488,6 +504,7 @@ def evaluate_quarantine(
 
     signals = (
         model_signal,
+        supply_signal,
         *median_signals,
         price_signal,
         share_signal,
@@ -505,6 +522,7 @@ def evaluate_quarantine(
                 len(collapse_slugs),
                 priced_slugs,
                 len(jump_slugs),
+                supply_worst,
             ),
             metric=first.metric,
             observed=first.observed,
@@ -537,6 +555,61 @@ def evaluate_quarantine(
     )
 
 
+def _source_supply_signal(
+    old_models: dict[str, ModelSpec],
+    new_models: dict[str, ModelSpec],
+    policy: QuarantinePolicy,
+) -> tuple[QuarantineSignal, tuple[str, int, int] | None]:
+    """Worst per-source supply loss between the two snapshots.
+
+    A model counts as lost for a source when a model that source
+    supplied in the previous snapshot is absent from the candidate
+    altogether. A model the other source still supplies is not lost,
+    even though the merged record now carries the other source's label:
+    relabeling is not an outage, disappearance is. The guard applies
+    only to sources that supplied at least ``min_source_supply_share``
+    of the previous catalog, so a two-model source vanishing from a
+    large catalog is churn, not an outage. Returns the signal and the
+    worst (source, previous count, lost count) triple for the report.
+    """
+    old_total = len(old_models)
+    if not old_total:
+        return (
+            QuarantineSignal(
+                metric=SOURCE_SUPPLY_METRIC,
+                observed=0.0,
+                threshold=policy.max_source_supply_drop_ratio,
+                tripped=False,
+            ),
+            None,
+        )
+    old_by_source: dict[str, set[str]] = {}
+    for slug, spec in old_models.items():
+        old_by_source.setdefault(spec.source, set()).add(slug)
+    candidate_slugs = set(new_models)
+    worst_drop = 0.0
+    worst: tuple[str, int, int] | None = None
+    for source in sorted(old_by_source):
+        previous_slugs = old_by_source[source]
+        previous_count = len(previous_slugs)
+        if previous_count / old_total < policy.min_source_supply_share:
+            continue
+        lost_count = len(previous_slugs - candidate_slugs)
+        drop = lost_count / previous_count
+        if drop > worst_drop:
+            worst_drop = drop
+            worst = (source, previous_count, lost_count)
+    return (
+        QuarantineSignal(
+            metric=SOURCE_SUPPLY_METRIC,
+            observed=_round(worst_drop),
+            threshold=policy.max_source_supply_drop_ratio,
+            tripped=worst_drop > policy.max_source_supply_drop_ratio,
+        ),
+        worst,
+    )
+
+
 def _reason(
     signal: QuarantineSignal,
     old_count: int,
@@ -544,11 +617,20 @@ def _reason(
     anomalous_count: int,
     priced_count: int,
     jump_count: int = 0,
+    supply_worst: tuple[str, int, int] | None = None,
 ) -> str:
     if signal.metric == MODEL_COUNT_METRIC:
         return (
             f"model count fell from {old_count} to {new_count} "
             f"({signal.observed:.1%}), above the {signal.threshold:.0%} ceiling"
+        )
+    if signal.metric == SOURCE_SUPPLY_METRIC and supply_worst is not None:
+        source, source_old, source_lost = supply_worst
+        return (
+            f"source {source} supplied {source_old} models in the previous "
+            f"snapshot and {source_lost} of them are absent from the "
+            f"candidate ({signal.observed:.1%} lost), above the "
+            f"{signal.threshold:.0%} ceiling for one source"
         )
     if signal.metric in _MEDIAN_METRICS.values():
         field_label = {
@@ -603,6 +685,7 @@ __all__ = [
     "MEDIAN_OUTPUT_JUMP_METRIC",
     "MODEL_COUNT_METRIC",
     "PRICE_DROP_METRIC",
+    "SOURCE_SUPPLY_METRIC",
     "ModelAnomaly",
     "QuarantineDecision",
     "QuarantinePolicy",
