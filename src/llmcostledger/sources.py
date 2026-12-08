@@ -7,14 +7,27 @@ resolve_alias_collisions: LiteLLM wins every field it defines, OpenRouter fills
 the gaps, and context windows merge to the larger known bound.
 
 Quarantine has two levels. A systemic trip (model count collapse, median
-price jump, or price anomalies too widespread to isolate) blocks the run and
+price jump, price anomalies too widespread to isolate) blocks the run and
 nothing is written. Isolated per-model anomalies do not block: the accepted
 snapshot keeps the model's last accepted record, and a quarantine entry in
 the snapshot records the held-back candidate value with its provenance. An
 isolated anomaly is accepted in the same run only when the other source
-independently reports the same price for that model and field (verified),
-or when a scoped override names the model; anything else stays quarantined
-and is re-evaluated against the same accepted baseline on the next run.
+independently reports the same price for that model and field
+(corroborated), or when a scoped override names the model; anything else
+stays quarantined and is re-evaluated against the same accepted baseline on
+the next run. Corroborated and overridden acceptances are persisted in the
+snapshot's acceptance record, with the override reason, so they stay
+auditable after the run.
+
+SyncResult.changed is the publication decision: it is true when the model
+diff is non-empty OR the persisted quarantine ledger changed (a model was
+held, a held candidate value moved, or a hold resolved), even when every
+accepted price is identical. Ledger comparison ignores last_snapshot_id,
+which is informational only: a model that stays held at the same candidate
+value does not force a commit every day. Any run that produces acceptance
+entries also produces a non-empty diff (an accepted anomaly is a price
+change), so the acceptance record needs no comparison of its own; it rides
+along with the commit its run already triggers.
 
 No wall clock is read here: the caller passes as_of_date and snapshot_id, and
 the only write goes through atomic_write_bytes, so a rejected candidate never
@@ -74,6 +87,7 @@ class SyncResult:
     written_path: str | None
     skipped: tuple[SkippedEntry, ...] = ()
     quarantine: tuple[QuarantineEntry, ...] = ()
+    changed: bool = False
 
 
 def _require_mapping(value: object, name: str) -> Mapping[str, Any]:
@@ -250,6 +264,25 @@ def _build_snapshot(
     return snapshot, skipped
 
 
+def _entry_to_dict(entry: QuarantineEntry) -> dict[str, Any]:
+    """Serialize one quarantine or acceptance entry in a fixed field order."""
+    payload: dict[str, Any] = {
+        "canonical_slug": entry.canonical_slug,
+        "field": entry.field,
+        "previous_value": entry.previous_value,
+        "candidate_value": entry.candidate_value,
+        "change_ratio": entry.change_ratio,
+        "source": entry.source,
+        "reason": entry.reason,
+        "status": entry.status,
+        "first_snapshot_id": entry.first_snapshot_id,
+        "last_snapshot_id": entry.last_snapshot_id,
+    }
+    if entry.override_reason is not None:
+        payload["override_reason"] = entry.override_reason
+    return payload
+
+
 def snapshot_to_dict(snapshot: DailySnapshot) -> dict[str, Any]:
     """Serialize a snapshot to a JSON-ready dict in a fixed field order."""
     if not isinstance(snapshot, DailySnapshot):
@@ -281,20 +314,19 @@ def snapshot_to_dict(snapshot: DailySnapshot) -> dict[str, Any]:
         # The quarantine ledger is written only when it is non-empty, so a
         # snapshot with no held-back prices serializes exactly as before.
         payload["quarantine"] = [
-            {
-                "canonical_slug": entry.canonical_slug,
-                "field": entry.field,
-                "previous_value": entry.previous_value,
-                "candidate_value": entry.candidate_value,
-                "change_ratio": entry.change_ratio,
-                "source": entry.source,
-                "reason": entry.reason,
-                "status": entry.status,
-                "first_snapshot_id": entry.first_snapshot_id,
-                "last_snapshot_id": entry.last_snapshot_id,
-            }
+            _entry_to_dict(entry)
             for entry in sorted(
                 snapshot.quarantine,
+                key=lambda item: (item.canonical_slug, item.field),
+            )
+        ]
+    if snapshot.acceptance:
+        # The acceptance record is written only when the run that produced
+        # this snapshot corroborated or overrode at least one anomaly.
+        payload["acceptance"] = [
+            _entry_to_dict(entry)
+            for entry in sorted(
+                snapshot.acceptance,
                 key=lambda item: (item.canonical_slug, item.field),
             )
         ]
@@ -334,7 +366,11 @@ def _required_str(entry: Mapping[str, Any], field: str, slug: str) -> str:
     return value
 
 
-_QUARANTINE_STATUSES = ("quarantined", "verified", "overridden")
+_QUARANTINE_STATUSES = ("quarantined",)
+_ACCEPTANCE_STATUSES = ("corroborated", "overridden")
+# Snapshots written by the first reliability patch called a corroborated
+# acceptance "verified"; accept the old word on read and normalize it.
+_STATUS_ALIASES = {"verified": "corroborated"}
 
 
 def _optional_ratio(entry: Mapping[str, Any], field: str, slug: str) -> float | None:
@@ -351,25 +387,27 @@ def _optional_ratio(entry: Mapping[str, Any], field: str, slug: str) -> float | 
     return number
 
 
-def _quarantine_from_payload(
+def _entries_from_payload(
     mapping: Mapping[str, Any],
+    key: str,
+    statuses: tuple[str, ...],
 ) -> tuple[QuarantineEntry, ...]:
-    """Read the optional quarantine ledger written by snapshot_to_dict."""
-    raw = mapping.get("quarantine")
+    """Read one entry list (quarantine ledger or acceptance record)."""
+    raw = mapping.get(key)
     if raw is None:
         return ()
     if not isinstance(raw, list):
-        raise SyncError(f"quarantine must be a list, got {type(raw).__name__}")
+        raise SyncError(f"{key} must be a list, got {type(raw).__name__}")
     entries: list[QuarantineEntry] = []
     seen: set[tuple[str, str]] = set()
     for index, item in enumerate(raw):
         if not isinstance(item, Mapping):
             raise SyncError(
-                f"quarantine[{index}] must be an object, got {type(item).__name__}"
+                f"{key}[{index}] must be an object, got {type(item).__name__}"
             )
         slug = item.get("canonical_slug")
         if not isinstance(slug, str) or not slug:
-            raise SyncError(f"quarantine[{index}] has no canonical_slug")
+            raise SyncError(f"{key}[{index}] has no canonical_slug")
         field_name = item.get("field")
         if field_name not in (
             "input_cost_per_million_usd",
@@ -377,24 +415,39 @@ def _quarantine_from_payload(
             "cache_read_cost_per_million_usd",
         ):
             raise SyncError(
-                f"quarantine entry {slug!r} has unknown field {field_name!r}"
+                f"{key} entry {slug!r} has unknown field {field_name!r}"
             )
         if (slug, field_name) in seen:
             raise SyncError(
-                f"quarantine repeats model {slug!r} field {field_name!r}"
+                f"{key} repeats model {slug!r} field {field_name!r}"
             )
         seen.add((slug, field_name))
         source = item.get("source")
         if source not in SOURCES:
-            raise SyncError(f"quarantine entry {slug!r} has unknown source {source!r}")
+            raise SyncError(f"{key} entry {slug!r} has unknown source {source!r}")
         status = item.get("status")
-        if status not in _QUARANTINE_STATUSES:
+        if isinstance(status, str):
+            status = _STATUS_ALIASES.get(status, status)
+        if status not in statuses:
             raise SyncError(
-                f"quarantine entry {slug!r} has unknown status {status!r}"
+                f"{key} entry {slug!r} has unknown status {status!r}"
             )
         reason = item.get("reason")
         if not isinstance(reason, str) or not reason:
-            raise SyncError(f"quarantine entry {slug!r} reason must be a non-empty string")
+            raise SyncError(f"{key} entry {slug!r} reason must be a non-empty string")
+        override_reason = item.get("override_reason")
+        if override_reason is not None and (
+            not isinstance(override_reason, str) or not override_reason.strip()
+        ):
+            raise SyncError(
+                f"{key} entry {slug!r} override_reason must be a non-empty "
+                "string when present"
+            )
+        if status == "overridden" and not override_reason:
+            raise SyncError(
+                f"{key} entry {slug!r} is overridden without an "
+                "override_reason; the acceptance would not be auditable"
+            )
         entries.append(
             QuarantineEntry(
                 canonical_slug=slug,
@@ -407,10 +460,18 @@ def _quarantine_from_payload(
                 status=status,
                 first_snapshot_id=_required_str(item, "first_snapshot_id", slug),
                 last_snapshot_id=_required_str(item, "last_snapshot_id", slug),
+                override_reason=override_reason,
             )
         )
     entries.sort(key=lambda entry: (entry.canonical_slug, entry.field))
     return tuple(entries)
+
+
+def _quarantine_from_payload(
+    mapping: Mapping[str, Any],
+) -> tuple[QuarantineEntry, ...]:
+    """Read the optional quarantine ledger written by snapshot_to_dict."""
+    return _entries_from_payload(mapping, "quarantine", _QUARANTINE_STATUSES)
 
 
 def snapshot_from_dict(payload: object) -> DailySnapshot:
@@ -468,6 +529,7 @@ def snapshot_from_dict(payload: object) -> DailySnapshot:
         snapshot_id=snapshot_id,
         models=tuple(merged),
         quarantine=_quarantine_from_payload(mapping),
+        acceptance=_entries_from_payload(mapping, "acceptance", _ACCEPTANCE_STATUSES),
     )
 
 
@@ -517,6 +579,7 @@ def _entry_from_anomaly(
     status: str,
     first_snapshot_id: str,
     last_snapshot_id: str,
+    override_reason: str | None = None,
 ) -> QuarantineEntry:
     return QuarantineEntry(
         canonical_slug=anomaly.canonical_slug,
@@ -529,6 +592,33 @@ def _entry_from_anomaly(
         status=status,
         first_snapshot_id=first_snapshot_id,
         last_snapshot_id=last_snapshot_id,
+        override_reason=override_reason,
+    )
+
+
+def _with_acceptance(
+    snapshot: DailySnapshot,
+    run_entries: list[QuarantineEntry],
+) -> DailySnapshot:
+    """Attach this run's corroborated/overridden entries to a snapshot."""
+    acceptance = tuple(
+        sorted(
+            (
+                entry
+                for entry in run_entries
+                if entry.status in _ACCEPTANCE_STATUSES
+            ),
+            key=lambda entry: (entry.canonical_slug, entry.field),
+        )
+    )
+    if not acceptance:
+        return snapshot
+    return DailySnapshot(
+        as_of_date=snapshot.as_of_date,
+        snapshot_id=snapshot.snapshot_id,
+        models=snapshot.models,
+        quarantine=snapshot.quarantine,
+        acceptance=acceptance,
     )
 
 
@@ -539,15 +629,16 @@ def _apply_quarantine(
     openrouter_specs: Sequence[ModelSpec],
     litellm_specs: Sequence[ModelSpec],
     policy: QuarantinePolicy | None,
+    override_reason: str | None = None,
 ) -> tuple[DailySnapshot, tuple[QuarantineEntry, ...]]:
     """Build the accepted snapshot from an allowed decision.
 
-    Isolated anomalies are verified against the second source where
+    Isolated anomalies are corroborated against the second source where
     possible; a model is held back when any of its anomalous fields stays
-    unverified, and its last accepted record is kept whole. Held-back
-    entries persist in the accepted snapshot, carrying the first snapshot
-    id that quarantined them; verified and overridden entries are returned
-    for the run report only.
+    uncorroborated, and its last accepted record is kept whole. Held-back
+    entries persist in the accepted snapshot's quarantine ledger, carrying
+    the first snapshot id that quarantined them; corroborated and
+    overridden entries persist in its acceptance record.
     """
     if policy is None:
         policy = QuarantinePolicy()
@@ -555,12 +646,16 @@ def _apply_quarantine(
     for anomaly in decision.overridden:
         run_entries.append(
             _entry_from_anomaly(
-                anomaly, "overridden", candidate.snapshot_id, candidate.snapshot_id
+                anomaly,
+                "overridden",
+                candidate.snapshot_id,
+                candidate.snapshot_id,
+                override_reason=override_reason,
             )
         )
     if not decision.isolated:
         run_entries.sort(key=lambda entry: (entry.canonical_slug, entry.field))
-        return candidate, tuple(run_entries)
+        return _with_acceptance(candidate, run_entries), tuple(run_entries)
 
     openrouter_index = _source_index(openrouter_specs)
     litellm_index = _source_index(litellm_specs)
@@ -579,7 +674,7 @@ def _apply_quarantine(
                 run_entries.append(
                     _entry_from_anomaly(
                         anomaly,
-                        "verified",
+                        "corroborated",
                         candidate.snapshot_id,
                         candidate.snapshot_id,
                     )
@@ -589,7 +684,7 @@ def _apply_quarantine(
 
     if not held:
         run_entries.sort(key=lambda entry: (entry.canonical_slug, entry.field))
-        return candidate, tuple(run_entries)
+        return _with_acceptance(candidate, run_entries), tuple(run_entries)
 
     previous_models = {spec.canonical_slug: spec for spec in previous.models}
     previous_entries = {
@@ -618,6 +713,7 @@ def _apply_quarantine(
         models=tuple(accepted_models),
         quarantine=tuple(persisted),
     )
+    accepted = _with_acceptance(accepted, run_entries)
     run_entries.sort(key=lambda entry: (entry.canonical_slug, entry.field))
     return accepted, tuple(run_entries)
 
@@ -640,8 +736,8 @@ def sync_sources(
     The candidate is built, evaluated by the quarantine, and only written
     when it is allowed. A systemic trip raises QuarantineTrippedError and
     leaves output_path untouched. Isolated anomalies are held back or
-    verified as described in _apply_quarantine, and the diff and the write
-    cover the accepted snapshot, never the raw candidate.
+    corroborated as described in _apply_quarantine, and the diff and the
+    write cover the accepted snapshot, never the raw candidate.
     """
     if previous is not None and not isinstance(previous, DailySnapshot):
         raise SyncError(f"previous must be a DailySnapshot, got {type(previous).__name__}")
@@ -679,8 +775,14 @@ def sync_sources(
             openrouter_specs,
             litellm_specs,
             policy,
+            override_reason=override_reason,
         )
     diff = diff_snapshots(previous, accepted)
+    changed = (
+        previous is None
+        or not diff.is_empty
+        or _ledger_key(previous.quarantine) != _ledger_key(accepted.quarantine)
+    )
     written_path: str | None = None
     if output_path is not None:
         data = canonical_dumpb(snapshot_to_dict(accepted))
@@ -693,19 +795,107 @@ def sync_sources(
         written_path=written_path,
         skipped=skipped,
         quarantine=run_entries,
+        changed=changed,
     )
+
+
+def _ledger_key(
+    entries: tuple[QuarantineEntry, ...],
+) -> tuple[tuple[object, ...], ...]:
+    """The publication-relevant identity of a quarantine ledger.
+
+    last_snapshot_id is excluded on purpose: it advances on every run that
+    re-confirms a hold, and a model that stays held at the same candidate
+    value must not force a commit every day. Every other field (including
+    first_snapshot_id, the held candidate value and the status) is part of
+    the published state, so a change to any of them is a change worth
+    committing.
+    """
+    return tuple(
+        (
+            entry.canonical_slug,
+            entry.field,
+            entry.previous_value,
+            entry.candidate_value,
+            entry.change_ratio,
+            entry.source,
+            entry.reason,
+            entry.status,
+            entry.first_snapshot_id,
+            entry.override_reason,
+        )
+        for entry in entries
+    )
+
+
+SYNC_OUTCOMES = ("changed", "quarantine_changed", "unchanged")
+
+
+def sync_outcome(previous: DailySnapshot | None, result: SyncResult) -> str:
+    """Classify one accepted run for the sync status record.
+
+    "changed" when model data moved, "quarantine_changed" when only the
+    quarantine ledger moved (a hold appeared, moved or resolved) and
+    "unchanged" when the run confirmed the published state exactly. A
+    blocked or failed run never reaches this function: it produces no
+    record, so the last success stays the last record.
+    """
+    if previous is None or not result.diff.is_empty:
+        return "changed"
+    if result.changed:
+        return "quarantine_changed"
+    return "unchanged"
+
+
+def build_sync_status(
+    *,
+    as_of_date: str,
+    live_snapshot_id: str,
+    outcome: str,
+    quarantine: tuple[QuarantineEntry, ...],
+) -> dict[str, Any]:
+    """Build the deterministic sync status record for one successful run.
+
+    The record names the last successful run date, the snapshot that is
+    live after the run, and the run outcome, so a reader can tell a
+    successful unchanged-data run (fresh date, outcome "unchanged") from a
+    missed or failed run (stale date) without any new schedule. The record
+    is date-grained on purpose: a second run on the same day with the same
+    outcome produces the identical record, so committing it again would be
+    churn and callers compare before writing.
+    """
+    _validate_as_of_date(as_of_date)
+    if not isinstance(live_snapshot_id, str) or not live_snapshot_id:
+        raise SyncError(
+            f"live_snapshot_id must be a non-empty string, got {live_snapshot_id!r}"
+        )
+    if outcome not in SYNC_OUTCOMES:
+        raise SyncError(
+            f"outcome must be one of {SYNC_OUTCOMES}, got {outcome!r}"
+        )
+    held = [entry for entry in quarantine if entry.status == "quarantined"]
+    return {
+        "last_success_date": as_of_date,
+        "live_snapshot_id": live_snapshot_id,
+        "outcome": outcome,
+        "quarantined_models": sorted({entry.canonical_slug for entry in held}),
+        "quarantined_field_count": len(held),
+    }
 
 
 __all__ = [
     "PRECEDENCE",
     "SOURCES",
+    "SYNC_OUTCOMES",
     "SkippedEntry",
     "SyncResult",
     "build_snapshot",
+    "build_sync_status",
     "merge_sources",
     "parse_litellm_feed",
     "parse_openrouter_feed",
     "snapshot_from_dict",
     "snapshot_to_dict",
+    "sync_outcome",
     "sync_sources",
 ]

@@ -7,21 +7,27 @@ snapshot in a way that looks like a broken upstream feed, the whole run is
 blocked and nothing is published.
 
 - the model count fell by more than 35 percent;
-- the median input price across models present in both snapshots rose by
-  more than 10x (a unit or currency mistake, not a hike);
+- the median price across models present in both snapshots rose by more
+  than 10x on any of the input, output or cache-read fields (a unit or
+  currency mistake, not a hike);
 - price collapses are too widespread to isolate: more than 5 percent of the
-  priced models present in both snapshots carry a dropped or removed price.
+  priced models present in both snapshots carry a dropped or removed price;
+- price jumps are too widespread to be ordinary repricing: more than 25
+  percent of the priced models present in both snapshots more than doubled
+  on at least one price field. The per-model bar for this breadth signal is
+  deliberately lower (2x) than the isolation bar (10x): one source's prices
+  shifting together is the signature of a source-specific fault, while
+  genuine same-day doublings hit a handful of models at most.
 
 Below that systemic ceiling, individual price anomalies are isolated
 instead of blocking every legitimate update. A model whose input, output or
 cache-read price fell by more than 35 percent, jumped by more than 10x, or
 disappeared is held back: the caller keeps the model's last accepted record
 and records a QuarantineEntry with the candidate value, the field, the
-source and the reason. Jumps never count toward the systemic share: a
-single model's jump is isolated, and a feed-wide unit error is already
-caught by the median jump signal. Whether an isolated anomaly is later
-verified against a second source or accepted through a scoped override is
-the caller's decision; this module only detects and classifies.
+source and the reason. A feed-wide unit error is caught by the median and
+breadth signals before isolation is considered. Whether an isolated anomaly
+is later verified against a second source or accepted through a scoped
+override is the caller's decision; this module only detects and classifies.
 
 Overrides are scoped, never blanket. The old force_override switch was
 removed: passing force_override=True raises QuarantineConfigError. A caller
@@ -47,14 +53,26 @@ from .models import DailySnapshot, ModelSpec, QuarantineReport
 
 MODEL_COUNT_METRIC = "model_count_drop"
 MEDIAN_JUMP_METRIC = "median_input_price_jump"
+MEDIAN_OUTPUT_JUMP_METRIC = "median_output_price_jump"
+MEDIAN_CACHE_JUMP_METRIC = "median_cache_read_price_jump"
 PRICE_DROP_METRIC = "input_price_drop"
 ANOMALOUS_SHARE_METRIC = "anomalous_model_share"
+JUMP_SHARE_METRIC = "anomalous_jump_share"
+
+_MEDIAN_METRICS = {
+    "input_cost_per_million_usd": MEDIAN_JUMP_METRIC,
+    "output_cost_per_million_usd": MEDIAN_OUTPUT_JUMP_METRIC,
+    "cache_read_cost_per_million_usd": MEDIAN_CACHE_JUMP_METRIC,
+}
 
 _SIGNAL_ORDER = (
     MODEL_COUNT_METRIC,
     MEDIAN_JUMP_METRIC,
+    MEDIAN_OUTPUT_JUMP_METRIC,
+    MEDIAN_CACHE_JUMP_METRIC,
     PRICE_DROP_METRIC,
     ANOMALOUS_SHARE_METRIC,
+    JUMP_SHARE_METRIC,
 )
 
 _FIELD_SHORT = {
@@ -73,14 +91,18 @@ class QuarantinePolicy:
     max_median_price_jump_ratio: float = 10.0
     max_anomalous_model_ratio: float = 0.05
     max_price_jump_ratio: float = 10.0
+    jump_share_model_ratio: float = 2.0
+    max_anomalous_jump_ratio: float = 0.25
     verify_tolerance_ratio: float = 0.05
 
     def __post_init__(self) -> None:
         _require_ratio("max_model_drop_ratio", self.max_model_drop_ratio)
         _require_ratio("max_price_drop_ratio", self.max_price_drop_ratio)
         _require_ratio("max_anomalous_model_ratio", self.max_anomalous_model_ratio)
+        _require_ratio("max_anomalous_jump_ratio", self.max_anomalous_jump_ratio)
         _require_jump("max_median_price_jump_ratio", self.max_median_price_jump_ratio)
         _require_jump("max_price_jump_ratio", self.max_price_jump_ratio)
+        _require_jump("jump_share_model_ratio", self.jump_share_model_ratio)
         tolerance = self.verify_tolerance_ratio
         if isinstance(tolerance, bool) or not isinstance(tolerance, (int, float)):
             raise QuarantineConfigError(
@@ -374,18 +396,28 @@ def evaluate_quarantine(
     )
 
     common = sorted(set(old_models) & set(new_models))
-    paired: list[tuple[float, float]] = []
+    paired_by_field: dict[str, list[tuple[float, float]]] = {
+        field_name: [] for field_name in PRICE_FIELDS
+    }
     anomalies: list[ModelAnomaly] = []
     anomalous_slugs: set[str] = set()
     collapse_slugs: set[str] = set()
+    jump_slugs: set[str] = set()
     priced_slugs = 0
     for slug in common:
         old_spec = old_models[slug]
         new_spec = new_models[slug]
-        old_price = _price_field(old_spec, "input_cost_per_million_usd")
-        new_price = _price_field(new_spec, "input_cost_per_million_usd")
-        if old_price is not None and new_price is not None:
-            paired.append((old_price, new_price))
+        for field_name in PRICE_FIELDS:
+            old_price = _price_field(old_spec, field_name)
+            new_price = _price_field(new_spec, field_name)
+            if old_price is not None and new_price is not None:
+                paired_by_field[field_name].append((old_price, new_price))
+                if old_price > 0 and (
+                    new_price <= 0
+                    or max(new_price / old_price, old_price / new_price)
+                    > policy.jump_share_model_ratio
+                ):
+                    jump_slugs.add(slug)
         if any(
             _price_field(old_spec, field_name) is not None
             for field_name in PRICE_FIELDS
@@ -401,19 +433,28 @@ def evaluate_quarantine(
             ):
                 collapse_slugs.add(slug)
 
-    old_median = median([old for old, _ in paired]) if paired else 0.0
-    new_median = median([new for _, new in paired]) if paired else 0.0
-    if old_median > 0:
-        median_ratio = _round(new_median / old_median)
-    else:
-        median_ratio = 1.0
-    median_signal = QuarantineSignal(
-        metric=MEDIAN_JUMP_METRIC,
-        observed=median_ratio,
-        threshold=policy.max_median_price_jump_ratio,
-        tripped=old_median > 0 and median_ratio > policy.max_median_price_jump_ratio,
-    )
+    median_signals: list[QuarantineSignal] = []
+    for field_name in PRICE_FIELDS:
+        pairs = paired_by_field[field_name]
+        old_median = median([old for old, _ in pairs]) if pairs else 0.0
+        new_median = median([new for _, new in pairs]) if pairs else 0.0
+        if old_median > 0:
+            median_ratio = _round(new_median / old_median)
+        else:
+            median_ratio = 1.0
+        median_signals.append(
+            QuarantineSignal(
+                metric=_MEDIAN_METRICS[field_name],
+                observed=median_ratio,
+                threshold=policy.max_median_price_jump_ratio,
+                tripped=(
+                    old_median > 0
+                    and median_ratio > policy.max_median_price_jump_ratio
+                ),
+            )
+        )
 
+    paired = paired_by_field["input_cost_per_million_usd"]
     worst_drop = 0.0
     for old_price, new_price in paired:
         if old_price <= 0:
@@ -437,8 +478,21 @@ def evaluate_quarantine(
         threshold=policy.max_anomalous_model_ratio,
         tripped=widespread and bool(collapse_slugs),
     )
+    jump_share = len(jump_slugs) / priced_slugs if priced_slugs else 0.0
+    jump_signal = QuarantineSignal(
+        metric=JUMP_SHARE_METRIC,
+        observed=_round(jump_share),
+        threshold=policy.max_anomalous_jump_ratio,
+        tripped=jump_share > policy.max_anomalous_jump_ratio and bool(jump_slugs),
+    )
 
-    signals = (model_signal, median_signal, price_signal, share_signal)
+    signals = (
+        model_signal,
+        *median_signals,
+        price_signal,
+        share_signal,
+        jump_signal,
+    )
     tripped = [signal for signal in signals if signal.tripped]
     anomalies_t = tuple(anomalies)
     if tripped:
@@ -450,6 +504,7 @@ def evaluate_quarantine(
                 new_count,
                 len(collapse_slugs),
                 priced_slugs,
+                len(jump_slugs),
             ),
             metric=first.metric,
             observed=first.observed,
@@ -488,15 +543,21 @@ def _reason(
     new_count: int,
     anomalous_count: int,
     priced_count: int,
+    jump_count: int = 0,
 ) -> str:
     if signal.metric == MODEL_COUNT_METRIC:
         return (
             f"model count fell from {old_count} to {new_count} "
             f"({signal.observed:.1%}), above the {signal.threshold:.0%} ceiling"
         )
-    if signal.metric == MEDIAN_JUMP_METRIC:
+    if signal.metric in _MEDIAN_METRICS.values():
+        field_label = {
+            MEDIAN_JUMP_METRIC: "input",
+            MEDIAN_OUTPUT_JUMP_METRIC: "output",
+            MEDIAN_CACHE_JUMP_METRIC: "cache-read",
+        }[signal.metric]
         return (
-            "median input price rose "
+            f"median {field_label} price rose "
             f"{signal.observed:g}x, above the {signal.threshold:g}x ceiling"
         )
     if signal.metric == PRICE_DROP_METRIC:
@@ -505,6 +566,12 @@ def _reason(
             f"above the {signal.threshold:.0%} ceiling, and price collapses "
             f"cover {anomalous_count} of {priced_count} priced models, too "
             "widespread to isolate"
+        )
+    if signal.metric == JUMP_SHARE_METRIC:
+        return (
+            f"price jumps cover {jump_count} of {priced_count} priced "
+            f"models ({signal.observed:.1%}), above the {signal.threshold:.0%} "
+            "ceiling for isolated quarantine"
         )
     return (
         f"price collapses cover {anomalous_count} of {priced_count} priced "
@@ -530,7 +597,10 @@ def enforce_quarantine(decision: QuarantineDecision) -> None:
 
 __all__ = [
     "ANOMALOUS_SHARE_METRIC",
+    "JUMP_SHARE_METRIC",
+    "MEDIAN_CACHE_JUMP_METRIC",
     "MEDIAN_JUMP_METRIC",
+    "MEDIAN_OUTPUT_JUMP_METRIC",
     "MODEL_COUNT_METRIC",
     "PRICE_DROP_METRIC",
     "ModelAnomaly",

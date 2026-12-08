@@ -41,6 +41,7 @@ class DailySnapshot:
     snapshot_id: str
     models: tuple[ModelSpec, ...]
     quarantine: tuple[QuarantineEntry, ...] = field(default_factory=tuple)
+    acceptance: tuple[QuarantineEntry, ...] = field(default_factory=tuple)
 
 
 @dataclass(frozen=True)
@@ -56,16 +57,19 @@ class QuarantineReport:
 
 @dataclass(frozen=True)
 class QuarantineEntry:
-    """One model price held back from a candidate snapshot, with provenance.
+    """One model price anomaly decided by a sync run, with provenance.
 
-    The accepted snapshot keeps the model's last accepted record; the entry
-    records the candidate value that was not accepted, the field it belongs
-    to, the source that reported it, and why. ``status`` is "quarantined"
-    for a price still held back, "verified" for an anomaly a second source
-    confirmed during the same run (the candidate value was accepted), or
-    "overridden" for an anomaly a named manual override accepted. Only
-    "quarantined" entries are persisted inside a snapshot; verified and
-    overridden entries are reported for the run that produced them.
+    The entry records the candidate value, the field it belongs to, the
+    source that reported it, and why the run decided as it did. ``status``
+    is "quarantined" for a price still held back (the accepted snapshot
+    keeps the model's last accepted record), "corroborated" for an anomaly
+    a second source confirmed during the same run (the candidate value was
+    accepted), or "overridden" for an anomaly a named manual override
+    accepted. Quarantined entries persist inside a snapshot under its
+    ``quarantine`` key; corroborated and overridden entries persist under
+    its ``acceptance`` key, so an acceptance stays auditable after the run
+    that made it. ``override_reason`` carries the operator's stated reason
+    for an overridden entry and is None otherwise.
     """
 
     canonical_slug: str
@@ -78,6 +82,7 @@ class QuarantineEntry:
     status: str
     first_snapshot_id: str
     last_snapshot_id: str
+    override_reason: str | None = None
 
 
 @dataclass(frozen=True)
