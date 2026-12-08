@@ -1245,8 +1245,9 @@ def render_latest_api(
     snapshot = _require_snapshot(snapshot, "snapshot")
     config = _require_config(config)
     segments = model_segments(snapshot)
+    model_slugs = {spec.canonical_slug for spec in snapshot.models}
     quarantined_slugs = sorted(
-        {entry.canonical_slug for entry in snapshot.quarantine}
+        {entry.canonical_slug for entry in snapshot.quarantine} & model_slugs
     )
     quarantined = set(quarantined_slugs)
     models = [

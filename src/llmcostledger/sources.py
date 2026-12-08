@@ -611,6 +611,7 @@ def _apply_quarantine(
             )
             persisted.append(entry)
             run_entries.append(entry)
+    persisted.sort(key=lambda entry: (entry.canonical_slug, entry.field))
     accepted = DailySnapshot(
         as_of_date=candidate.as_of_date,
         snapshot_id=candidate.snapshot_id,
