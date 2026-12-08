@@ -85,6 +85,12 @@ def snapshot_rows(snapshot: DailySnapshot) -> tuple[dict[str, Any], ...]:
     """One flat row per model, ordered by canonical slug."""
     snapshot = _require_snapshot(snapshot, "snapshot")
     quarantined = {entry.canonical_slug for entry in snapshot.quarantine}
+    accepted: dict[str, str] = {}
+    for entry in snapshot.acceptance:
+        if entry.status == "overridden":
+            accepted[entry.canonical_slug] = "overridden"
+        elif entry.canonical_slug not in accepted:
+            accepted[entry.canonical_slug] = "corroborated"
     rows: list[dict[str, Any]] = []
     for spec in sorted(snapshot.models, key=lambda item: item.canonical_slug):
         rows.append(
@@ -106,7 +112,7 @@ def snapshot_rows(snapshot: DailySnapshot) -> tuple[dict[str, Any], ...]:
                 "price_status": (
                     "stale_quarantined"
                     if spec.canonical_slug in quarantined
-                    else "verified"
+                    else accepted.get(spec.canonical_slug, "accepted")
                 ),
             }
         )
@@ -240,8 +246,12 @@ def render_dataset_card(
         "Prices are US dollars per one million tokens; `aliases` joins several\n"
         "names with a pipe character. Missing prices are null rather than zero.\n"
         "`price_status` is `stale_quarantined` for a model whose prices are the\n"
-        "last accepted values, held back because the latest feed reported an\n"
-        "unverified change; it is `verified` for every other model.\n"
+        "last accepted values, held back because the latest feed reported a\n"
+        "change that no second source corroborated; `corroborated` for a price\n"
+        "whose change a second source confirmed in the sync run that produced\n"
+        "this snapshot; `overridden` for a price a named manual override\n"
+        "accepted; and `accepted` for every other model. Only `corroborated`\n"
+        "means two sources agreed; `accepted` claims nothing beyond that.\n"
     )
 
 
@@ -260,6 +270,20 @@ def _manifest(
         "row_count": row_count,
         "quarantined_model_count": len(
             {entry.canonical_slug for entry in snapshot.quarantine}
+        ),
+        "corroborated_model_count": len(
+            {
+                entry.canonical_slug
+                for entry in snapshot.acceptance
+                if entry.status == "corroborated"
+            }
+        ),
+        "overridden_model_count": len(
+            {
+                entry.canonical_slug
+                for entry in snapshot.acceptance
+                if entry.status == "overridden"
+            }
         ),
         "canonical_sha256": digest,
         "fields": list(ROW_FIELDS),

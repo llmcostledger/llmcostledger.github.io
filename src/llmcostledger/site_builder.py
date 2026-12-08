@@ -39,6 +39,7 @@ from .errors import (
 )
 from .io_guard import atomic_write_bytes
 from .models import DailySnapshot, ModelSpec, OpenWeightProfile, PriceChange
+from .sources import snapshot_to_dict
 from .svg_badges import (
     format_price,
     humanize_tokens,
@@ -1054,9 +1055,25 @@ def render_model_page(
             '<p class="note">Price status: stale. The prices above are the last '
             "accepted values, held since snapshot "
             f"{escape(held_entries[0].first_snapshot_id)}, because the latest "
-            f"feed reported an unverified change to the {escape(held_fields)} "
-            "price. The candidate values are recorded in the snapshot "
+            f"feed reported a change to the {escape(held_fields)} "
+            "price that no second source corroborated. The candidate values "
+            "are recorded in the snapshot "
             "quarantine ledger and are not published as current prices.</p>"
+        )
+
+    override_entries = [
+        entry
+        for entry in snapshot.acceptance
+        if entry.canonical_slug == spec.canonical_slug
+        and entry.status == "overridden"
+    ]
+    override_html = ""
+    if override_entries and not held_entries:
+        override_html = (
+            '<p class="note">Price status: accepted by manual override. The '
+            "latest feed reported a change beyond the quarantine ceiling "
+            "for this model and a named override accepted it; the reason "
+            "is recorded in the snapshot acceptance ledger.</p>"
         )
 
     if has_api_price(spec):
@@ -1128,6 +1145,7 @@ def render_model_page(
         "<h2>Published terms</h2>"
         f'<dl class="facts">{fact_rows}</dl>'
         f"{stale_html}"
+        f"{override_html}"
         "<h2>Cost at the default workload</h2>"
         f"{cost_html}"
         "<h2>Memory and badges</h2>"
@@ -1184,6 +1202,39 @@ def render_model_page(
     )
 
 
+def _price_statuses(snapshot: DailySnapshot) -> dict[str, str]:
+    """The published price status of every model in a snapshot.
+
+    "accepted" is the ordinary case and claims nothing beyond acceptance
+    from the feeds. "corroborated" marks a price whose anomaly a second
+    source confirmed in the run that produced this snapshot, "overridden"
+    a price a named manual override accepted, and "stale_quarantined" a
+    price held back at its last accepted value. A held-back price outranks
+    an acceptance for the same model: part of the record is stale.
+    """
+    model_slugs = {spec.canonical_slug for spec in snapshot.models}
+    statuses = {slug: "accepted" for slug in model_slugs}
+    for entry in snapshot.acceptance:
+        if entry.canonical_slug not in model_slugs:
+            continue
+        if entry.status == "overridden":
+            statuses[entry.canonical_slug] = "overridden"
+        elif statuses[entry.canonical_slug] == "accepted":
+            statuses[entry.canonical_slug] = "corroborated"
+    for entry in snapshot.quarantine:
+        if entry.canonical_slug in model_slugs:
+            statuses[entry.canonical_slug] = "stale_quarantined"
+    return statuses
+
+
+def _held_fields(snapshot: DailySnapshot) -> dict[str, list[str]]:
+    """The price fields held back per model, sorted, for API records."""
+    held: dict[str, set[str]] = {}
+    for entry in snapshot.quarantine:
+        held.setdefault(entry.canonical_slug, set()).add(entry.field)
+    return {slug: sorted(fields) for slug, fields in held.items()}
+
+
 def api_model_path(segment: str) -> str:
     """Public JSON path for one model record."""
     return f"{API_ROOT}/models/{segment}.json"
@@ -1194,10 +1245,11 @@ def _model_api_record(
     config: SiteBuildConfig,
     segment: str,
     *,
-    price_status: str = "verified",
+    price_status: str = "accepted",
+    held_fields: tuple[str, ...] = (),
 ) -> dict[str, object]:
     profile = _find_profile(config, spec.canonical_slug)
-    return {
+    record: dict[str, object] = {
         "canonical_slug": spec.canonical_slug,
         "display_name": spec.display_name,
         "provider": spec.provider,
@@ -1233,6 +1285,9 @@ def _model_api_record(
             "badge_sync": f"/badges/{segment}-sync.svg",
         },
     }
+    if held_fields:
+        record["held_fields"] = list(held_fields)
+    return record
 
 
 def render_latest_api(
@@ -1249,20 +1304,34 @@ def render_latest_api(
     quarantined_slugs = sorted(
         {entry.canonical_slug for entry in snapshot.quarantine} & model_slugs
     )
-    quarantined = set(quarantined_slugs)
+    statuses = _price_statuses(snapshot)
+    held_fields = _held_fields(snapshot)
     models = [
         _model_api_record(
             spec,
             config,
             segments[spec.canonical_slug],
-            price_status=(
-                "stale_quarantined"
-                if spec.canonical_slug in quarantined
-                else "verified"
-            ),
+            price_status=statuses[spec.canonical_slug],
+            held_fields=tuple(held_fields.get(spec.canonical_slug, ())),
         )
         for spec in _sorted_specs(snapshot)
     ]
+    snapshot_block: dict[str, object] = {
+        "snapshot_id": snapshot.snapshot_id,
+        "as_of_date": snapshot.as_of_date,
+        "model_count": len(models),
+        "quarantined_model_count": len(quarantined_slugs),
+        "quarantined_models": quarantined_slugs,
+    }
+    # The full ledger and acceptance record travel with the envelope, so
+    # an API consumer can see why a price is stale or how it was accepted,
+    # not just the status word. Serialized exactly as in the snapshot
+    # file, and only when non-empty.
+    serialized = snapshot_to_dict(snapshot)
+    if "quarantine" in serialized:
+        snapshot_block["quarantine"] = serialized["quarantine"]
+    if "acceptance" in serialized:
+        snapshot_block["acceptance"] = serialized["acceptance"]
     payload: dict[str, object] = {
         "schema_version": API_SCHEMA_VERSION,
         "site": {
@@ -1270,13 +1339,7 @@ def render_latest_api(
             "description": config.site_description,
             "url": config.site_url,
         },
-        "snapshot": {
-            "snapshot_id": snapshot.snapshot_id,
-            "as_of_date": snapshot.as_of_date,
-            "model_count": len(models),
-            "quarantined_model_count": len(quarantined_slugs),
-            "quarantined_models": quarantined_slugs,
-        },
+        "snapshot": snapshot_block,
         "gpus": [
             {
                 "id": option.gpu_id,
@@ -2030,7 +2093,8 @@ def render_site_files(
     }
     if include_snapshots:
         files[f"api/v1/snapshots/{slug_segment(snapshot.snapshot_id)}.json"] = latest
-    quarantined = {entry.canonical_slug for entry in snapshot.quarantine}
+    statuses = _price_statuses(snapshot)
+    held_fields = _held_fields(snapshot)
     for spec in _sorted_specs(snapshot):
         segment = segments[spec.canonical_slug]
         files[f"models/{segment}.html"] = render_model_page(
@@ -2040,11 +2104,8 @@ def render_site_files(
             spec,
             config,
             segment,
-            price_status=(
-                "stale_quarantined"
-                if spec.canonical_slug in quarantined
-                else "verified"
-            ),
+            price_status=statuses[spec.canonical_slug],
+            held_fields=tuple(held_fields.get(spec.canonical_slug, ())),
         )
         files[api_model_path(segment).lstrip("/")] = (
             json.dumps(record, sort_keys=True, indent=2, ensure_ascii=False) + "\n"

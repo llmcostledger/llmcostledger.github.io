@@ -62,6 +62,20 @@ def _fmt_optional(value: float | None) -> str:
     return "n/a" if value is None else str(value)
 
 
+def _status_line(status: str) -> str:
+    """One-line explanation of a price status for text CLI output."""
+    if status == "stale_quarantined":
+        return (
+            "stale_quarantined (held back at the last accepted price; "
+            "the candidate value is in the snapshot quarantine ledger)"
+        )
+    if status == "overridden":
+        return "overridden (accepted by a named manual override; see the acceptance ledger)"
+    if status == "corroborated":
+        return "corroborated (the change was confirmed by a second source)"
+    return status
+
+
 def _cmd_calc(args: argparse.Namespace) -> int:
     snapshot = _load_snapshot(args.snapshot)
     spec = _resolve_spec(snapshot, args.model)
@@ -72,12 +86,14 @@ def _cmd_calc(args: argparse.Namespace) -> int:
         cache_hit_rate=args.cache_hit_rate,
         retry_rate=args.retry_rate,
         input_token_share=args.input_share,
+        snapshot=snapshot,
     )
     if args.json:
         _emit_json(report)
         return 0
     effective = report["effective"]
     print(f"model: {report['model']} ({report['display_name']})")
+    print(f"price status: {_status_line(report['price_status'])}")
     print(
         "request: "
         f"{args.input_tokens} input + {args.output_tokens} output tokens, "
@@ -204,11 +220,13 @@ def _cmd_breakeven(args: argparse.Namespace) -> int:
         gpu_hours_per_day=args.hours_per_day,
         quantization=args.quant,
         context_tokens=args.context,
+        snapshot=snapshot,
     )
     if args.json:
         _emit_json(report)
         return 0
     print(f"model: {report['model']}")
+    print(f"price status: {_status_line(report['price_status'])}")
     print(
         f"gpu: {report['gpu']['name']} at "
         f"{_money(report['gpu']['hourly_usd'])}/h, "
@@ -280,6 +298,9 @@ def _cmd_list(args: argparse.Namespace) -> int:
                             spec.cache_read_cost_per_million_usd
                         ),
                         "max_input_tokens": spec.max_input_tokens,
+                        "price_status": sdk.price_status(
+                            snapshot, spec.canonical_slug
+                        ),
                     }
                     for spec in sorted(
                         snapshot.models, key=lambda item: item.canonical_slug
@@ -295,6 +316,13 @@ def _cmd_list(args: argparse.Namespace) -> int:
             rows,
         )
     )
+    flagged: dict[str, list[str]] = {}
+    for spec in sorted(snapshot.models, key=lambda item: item.canonical_slug):
+        status = sdk.price_status(snapshot, spec.canonical_slug)
+        if status != "accepted":
+            flagged.setdefault(status, []).append(spec.canonical_slug)
+    for status in sorted(flagged):
+        print(f"price status {status}: {', '.join(flagged[status])}")
     return 0
 
 
