@@ -40,6 +40,7 @@ class DailySnapshot:
     as_of_date: str
     snapshot_id: str
     models: tuple[ModelSpec, ...]
+    quarantine: tuple[QuarantineEntry, ...] = field(default_factory=tuple)
 
 
 @dataclass(frozen=True)
@@ -51,6 +52,32 @@ class QuarantineReport:
     observed: float
     threshold: float
     snapshot_id: str
+
+
+@dataclass(frozen=True)
+class QuarantineEntry:
+    """One model price held back from a candidate snapshot, with provenance.
+
+    The accepted snapshot keeps the model's last accepted record; the entry
+    records the candidate value that was not accepted, the field it belongs
+    to, the source that reported it, and why. ``status`` is "quarantined"
+    for a price still held back, "verified" for an anomaly a second source
+    confirmed during the same run (the candidate value was accepted), or
+    "overridden" for an anomaly a named manual override accepted. Only
+    "quarantined" entries are persisted inside a snapshot; verified and
+    overridden entries are reported for the run that produced them.
+    """
+
+    canonical_slug: str
+    field: str
+    previous_value: float | None
+    candidate_value: float | None
+    change_ratio: float | None
+    source: str
+    reason: str
+    status: str
+    first_snapshot_id: str
+    last_snapshot_id: str
 
 
 @dataclass(frozen=True)

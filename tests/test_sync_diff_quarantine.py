@@ -32,6 +32,7 @@ from llmcostledger.errors import (
 )
 from llmcostledger.models import DailySnapshot, ModelSpec, QuarantineReport
 from llmcostledger.quarantine import (
+    ANOMALOUS_SHARE_METRIC,
     MEDIAN_JUMP_METRIC,
     MODEL_COUNT_METRIC,
     PRICE_DROP_METRIC,
@@ -324,22 +325,35 @@ def test_sync_blocks_model_drop_and_leaves_no_file(tmp_path):
     assert not output.exists()
 
 
-def test_sync_force_override_writes_blocked_snapshot(tmp_path):
+def test_sync_blanket_force_override_is_rejected(tmp_path):
+    # The blanket override was removed: it used to let even a systemic
+    # model-count collapse through. Passing it now is a config error, and
+    # a scoped override cannot bypass a systemic trip either.
     previous = _snapshot([_spec(f"model-{index:02d}") for index in range(10)])
     output = tmp_path / "snapshot.json"
-    result = sync_sources(
-        previous,
-        _openrouter_payload("model-00"),
-        _litellm_payload("model-01"),
-        as_of_date="2026-12-03",
-        snapshot_id="snap-2",
-        output_path=output,
-        force_override=True,
-    )
-    assert output.exists()
-    assert result.decision.force_override is True
-    assert result.decision.report is not None
-    assert result.decision.allowed is True
+    with pytest.raises(QuarantineConfigError, match="blanket force_override"):
+        sync_sources(
+            previous,
+            _openrouter_payload("model-00"),
+            _litellm_payload("model-01"),
+            as_of_date="2026-12-03",
+            snapshot_id="snap-2",
+            output_path=output,
+            force_override=True,
+        )
+    assert not output.exists()
+    with pytest.raises(QuarantineTrippedError, match="model count"):
+        sync_sources(
+            previous,
+            _openrouter_payload("model-00"),
+            _litellm_payload("model-01"),
+            as_of_date="2026-12-03",
+            snapshot_id="snap-2",
+            output_path=output,
+            override_models={"model-00"},
+            override_reason="operator accepted the smaller catalog",
+        )
+    assert not output.exists()
 
 
 def test_sync_reports_price_drop_in_diff():
@@ -624,14 +638,31 @@ def test_median_jump_exactly_ten_x_passes():
     assert decision.allowed is True
 
 
-def test_force_override_allows_but_records_the_report():
+def test_blanket_force_override_is_rejected():
     previous = _snapshot([_spec("model-a", input_cost=10.0)])
     candidate = _snapshot([_spec("model-a", input_cost=1.0)], snapshot_id="snap-2")
-    decision = evaluate_quarantine(previous, candidate, force_override=True)
+    with pytest.raises(QuarantineConfigError, match="blanket force_override"):
+        evaluate_quarantine(previous, candidate, force_override=True)
+
+
+def test_scoped_override_accepts_named_model_and_records_it():
+    specs = [_spec(f"model-{index:02d}", input_cost=10.0) for index in range(30)]
+    previous = _snapshot(specs)
+    candidate_specs = [_spec(f"model-{index:02d}", input_cost=10.0) for index in range(30)]
+    candidate_specs[0] = _spec("model-00", input_cost=1.0)
+    candidate = _snapshot(candidate_specs, snapshot_id="snap-2")
+    decision = evaluate_quarantine(
+        previous,
+        candidate,
+        override_models={"model-00"},
+        override_reason="provider confirmed the new price",
+    )
     assert decision.allowed is True
-    assert decision.force_override is True
-    assert decision.report is not None
-    assert decision.report.snapshot_id == "snap-2"
+    assert decision.report is None
+    assert decision.isolated == ()
+    assert len(decision.overridden) == 1
+    assert decision.overridden[0].canonical_slug == "model-00"
+    assert decision.overridden[0].field == "input_cost_per_million_usd"
 
 
 def test_first_snapshot_is_never_quarantined():
@@ -642,6 +673,7 @@ def test_first_snapshot_is_never_quarantined():
         MODEL_COUNT_METRIC,
         MEDIAN_JUMP_METRIC,
         PRICE_DROP_METRIC,
+        ANOMALOUS_SHARE_METRIC,
     ]
 
 

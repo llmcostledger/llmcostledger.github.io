@@ -28,6 +28,7 @@ from .models import (
     ModelSpec,
     OpenWeightProfile,
     PriceChange,
+    QuarantineEntry,
     QuarantineReport,
     VramEstimate,
 )
@@ -52,6 +53,7 @@ __all__ = [
     "PriceChange",
     "PricingError",
     "QuarantineConfigError",
+    "QuarantineEntry",
     "QuarantineReport",
     "QuarantineTrippedError",
     "SchemaValidationError",

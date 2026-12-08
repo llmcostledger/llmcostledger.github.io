@@ -1,35 +1,67 @@
 """Anomaly quarantine for candidate snapshots.
 
-A sync run is blocked when the candidate differs from the last accepted
-snapshot in a way that looks like a broken upstream feed rather than a real
-price move:
+Two levels of protection run against the last accepted snapshot.
+
+Systemic signals fail closed: when the candidate differs from the accepted
+snapshot in a way that looks like a broken upstream feed, the whole run is
+blocked and nothing is published.
 
 - the model count fell by more than 35 percent;
-- the median input price across models present in both snapshots rose by more
-  than 10x (a unit or currency mistake, not a hike);
-- any shared model's input price fell by more than 35 percent (a sudden drop
-  that must not be published before a reviewer looks at it).
+- the median input price across models present in both snapshots rose by
+  more than 10x (a unit or currency mistake, not a hike);
+- price collapses are too widespread to isolate: more than 5 percent of the
+  priced models present in both snapshots carry a dropped or removed price.
 
-Thresholds are strictly exclusive: a drop of exactly 35 percent passes. A
-workflow_dispatch run sets force_override=True, which records the report but
-lets the run through. Every threshold to this module is passed in through a
-QuarantinePolicy; no wall clock is read and no I/O is done here.
+Below that systemic ceiling, individual price anomalies are isolated
+instead of blocking every legitimate update. A model whose input, output or
+cache-read price fell by more than 35 percent, jumped by more than 10x, or
+disappeared is held back: the caller keeps the model's last accepted record
+and records a QuarantineEntry with the candidate value, the field, the
+source and the reason. Jumps never count toward the systemic share: a
+single model's jump is isolated, and a feed-wide unit error is already
+caught by the median jump signal. Whether an isolated anomaly is later
+verified against a second source or accepted through a scoped override is
+the caller's decision; this module only detects and classifies.
+
+Overrides are scoped, never blanket. The old force_override switch was
+removed: passing force_override=True raises QuarantineConfigError. A caller
+may name individual models in override_models together with an
+override_reason; those models' anomalies are reported as overridden and do
+not block or isolate. An override never bypasses a systemic signal.
+
+Thresholds are strictly exclusive: a drop of exactly 35 percent passes.
+Every threshold is passed in through a QuarantinePolicy; no wall clock is
+read and no I/O is done here.
 """
 
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from collections.abc import Collection
+from dataclasses import dataclass, field
 from statistics import median
 
+from .diff_engine import PRICE_FIELDS
 from .errors import QuarantineConfigError, QuarantineTrippedError
 from .models import DailySnapshot, ModelSpec, QuarantineReport
 
 MODEL_COUNT_METRIC = "model_count_drop"
 MEDIAN_JUMP_METRIC = "median_input_price_jump"
 PRICE_DROP_METRIC = "input_price_drop"
+ANOMALOUS_SHARE_METRIC = "anomalous_model_share"
 
-_SIGNAL_ORDER = (MODEL_COUNT_METRIC, MEDIAN_JUMP_METRIC, PRICE_DROP_METRIC)
+_SIGNAL_ORDER = (
+    MODEL_COUNT_METRIC,
+    MEDIAN_JUMP_METRIC,
+    PRICE_DROP_METRIC,
+    ANOMALOUS_SHARE_METRIC,
+)
+
+_FIELD_SHORT = {
+    "input_cost_per_million_usd": "input",
+    "output_cost_per_million_usd": "output",
+    "cache_read_cost_per_million_usd": "cache_read",
+}
 
 
 @dataclass(frozen=True)
@@ -39,19 +71,26 @@ class QuarantinePolicy:
     max_model_drop_ratio: float = 0.35
     max_price_drop_ratio: float = 0.35
     max_median_price_jump_ratio: float = 10.0
+    max_anomalous_model_ratio: float = 0.05
+    max_price_jump_ratio: float = 10.0
+    verify_tolerance_ratio: float = 0.05
 
     def __post_init__(self) -> None:
         _require_ratio("max_model_drop_ratio", self.max_model_drop_ratio)
         _require_ratio("max_price_drop_ratio", self.max_price_drop_ratio)
-        jump = self.max_median_price_jump_ratio
-        if isinstance(jump, bool) or not isinstance(jump, (int, float)):
+        _require_ratio("max_anomalous_model_ratio", self.max_anomalous_model_ratio)
+        _require_jump("max_median_price_jump_ratio", self.max_median_price_jump_ratio)
+        _require_jump("max_price_jump_ratio", self.max_price_jump_ratio)
+        tolerance = self.verify_tolerance_ratio
+        if isinstance(tolerance, bool) or not isinstance(tolerance, (int, float)):
             raise QuarantineConfigError(
-                f"max_median_price_jump_ratio must be a number, got {jump!r}"
+                f"verify_tolerance_ratio must be a number, got {tolerance!r}"
             )
-        if not math.isfinite(float(jump)) or float(jump) <= 1.0:
+        number = float(tolerance)
+        if not math.isfinite(number) or not 0.0 <= number < 1.0:
             raise QuarantineConfigError(
-                "max_median_price_jump_ratio must be finite and above 1.0, "
-                f"got {jump!r}"
+                "verify_tolerance_ratio must be finite and in [0, 1), "
+                f"got {tolerance!r}"
             )
 
 
@@ -62,6 +101,15 @@ def _require_ratio(name: str, value: object) -> None:
     if not math.isfinite(number) or not 0.0 < number < 1.0:
         raise QuarantineConfigError(
             f"{name} must be finite and strictly between 0 and 1, got {value!r}"
+        )
+
+
+def _require_jump(name: str, value: object) -> None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise QuarantineConfigError(f"{name} must be a number, got {value!r}")
+    if not math.isfinite(float(value)) or float(value) <= 1.0:
+        raise QuarantineConfigError(
+            f"{name} must be finite and above 1.0, got {value!r}"
         )
 
 
@@ -76,6 +124,20 @@ class QuarantineSignal:
 
 
 @dataclass(frozen=True)
+class ModelAnomaly:
+    """One anomalous price field on one model, with provenance."""
+
+    canonical_slug: str
+    field: str
+    previous_value: float | None
+    candidate_value: float | None
+    change_ratio: float | None
+    source: str
+    metric: str
+    reason: str
+
+
+@dataclass(frozen=True)
 class QuarantineDecision:
     """The outcome of evaluating a candidate snapshot for acceptance."""
 
@@ -83,6 +145,9 @@ class QuarantineDecision:
     force_override: bool
     report: QuarantineReport | None
     signals: tuple[QuarantineSignal, ...]
+    anomalies: tuple[ModelAnomaly, ...] = field(default_factory=tuple)
+    isolated: tuple[ModelAnomaly, ...] = field(default_factory=tuple)
+    overridden: tuple[ModelAnomaly, ...] = field(default_factory=tuple)
 
 
 def _require_snapshot(value: object, name: str) -> DailySnapshot:
@@ -105,18 +170,19 @@ def _index(snapshot: DailySnapshot) -> dict[str, ModelSpec]:
     return indexed
 
 
-def _price(spec: ModelSpec) -> float | None:
-    value = spec.input_cost_per_million_usd
+def _price_field(spec: ModelSpec, field_name: str) -> float | None:
+    value = getattr(spec, field_name)
     if value is None:
         return None
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise QuarantineConfigError(
-            f"model {spec.canonical_slug!r} input price is not numeric: {value!r}"
+            f"model {spec.canonical_slug!r} field {field_name} is not numeric: "
+            f"{value!r}"
         )
     number = float(value)
     if not math.isfinite(number) or number < 0:
         raise QuarantineConfigError(
-            f"model {spec.canonical_slug!r} input price is not a finite "
+            f"model {spec.canonical_slug!r} field {field_name} is not a finite "
             f"non-negative number: {value!r}"
         )
     return number
@@ -124,6 +190,118 @@ def _price(spec: ModelSpec) -> float | None:
 
 def _round(value: float) -> float:
     return round(value, 6)
+
+
+def _model_anomalies(
+    old_spec: ModelSpec,
+    new_spec: ModelSpec,
+    policy: QuarantinePolicy,
+) -> list[ModelAnomaly]:
+    """Every anomalous price field for one model present in both snapshots."""
+    slug = old_spec.canonical_slug
+    found: list[ModelAnomaly] = []
+    for field_name in PRICE_FIELDS:
+        short = _FIELD_SHORT[field_name]
+        old_value = _price_field(old_spec, field_name)
+        new_value = _price_field(new_spec, field_name)
+        if old_value is None:
+            # A price appearing where none was declared is new information,
+            # not an anomaly; the diff records it as a price change.
+            continue
+        if new_value is None:
+            found.append(
+                ModelAnomaly(
+                    canonical_slug=slug,
+                    field=field_name,
+                    previous_value=old_value,
+                    candidate_value=None,
+                    change_ratio=None,
+                    source=new_spec.source,
+                    metric=f"{short}_price_removed",
+                    reason=(
+                        f"{short} price of {old_value} per million was "
+                        "removed by the candidate feed"
+                    ),
+                )
+            )
+            continue
+        if old_value <= 0:
+            # A free-tier baseline has no ratio to judge a move against.
+            continue
+        drop = (old_value - new_value) / old_value
+        if drop > policy.max_price_drop_ratio:
+            found.append(
+                ModelAnomaly(
+                    canonical_slug=slug,
+                    field=field_name,
+                    previous_value=old_value,
+                    candidate_value=new_value,
+                    change_ratio=_round(-drop),
+                    source=new_spec.source,
+                    metric=f"{short}_price_drop",
+                    reason=(
+                        f"{short} price fell {drop:.1%} from {old_value} to "
+                        f"{new_value} per million, above the "
+                        f"{policy.max_price_drop_ratio:.0%} ceiling"
+                    ),
+                )
+            )
+        elif new_value / old_value > policy.max_price_jump_ratio:
+            jump = new_value / old_value
+            found.append(
+                ModelAnomaly(
+                    canonical_slug=slug,
+                    field=field_name,
+                    previous_value=old_value,
+                    candidate_value=new_value,
+                    change_ratio=_round(jump - 1.0),
+                    source=new_spec.source,
+                    metric=f"{short}_price_jump",
+                    reason=(
+                        f"{short} price rose {jump:g}x from {old_value} to "
+                        f"{new_value} per million, above the "
+                        f"{policy.max_price_jump_ratio:g}x ceiling"
+                    ),
+                )
+            )
+    return found
+
+
+def _validate_overrides(
+    override_models: Collection[str],
+    override_reason: str | None,
+    candidate_models: dict[str, ModelSpec],
+) -> frozenset[str]:
+    if isinstance(override_models, (str, bytes)) or not isinstance(
+        override_models, Collection
+    ):
+        raise QuarantineConfigError(
+            "override_models must be a collection of model slugs, got "
+            f"{type(override_models).__name__}"
+        )
+    slugs: set[str] = set()
+    for slug in override_models:
+        if not isinstance(slug, str) or not slug:
+            raise QuarantineConfigError(
+                f"override model slug must be a non-empty string, got {slug!r}"
+            )
+        slugs.add(slug)
+    if slugs and (not isinstance(override_reason, str) or not override_reason.strip()):
+        raise QuarantineConfigError(
+            "override_models requires a non-empty override_reason so the "
+            "acceptance is auditable"
+        )
+    if not slugs and override_reason is not None:
+        raise QuarantineConfigError(
+            "override_reason was given without any override_models"
+        )
+    unknown = sorted(slug for slug in slugs if slug not in candidate_models)
+    if unknown:
+        raise QuarantineConfigError(
+            "override_models names models absent from the candidate: "
+            + ", ".join(unknown)
+        )
+    return frozenset(slugs)
 
 
 def _describe(metric: str, report: QuarantineReport) -> str:
@@ -147,11 +325,16 @@ def evaluate_quarantine(
     candidate: DailySnapshot,
     policy: QuarantinePolicy | None = None,
     force_override: bool = False,
+    override_models: Collection[str] = (),
+    override_reason: str | None = None,
 ) -> QuarantineDecision:
     """Evaluate every quarantine signal for one candidate snapshot.
 
     A missing previous snapshot is a first run: there is no baseline to
-    compare against, so nothing can be anomalous.
+    compare against, so nothing can be anomalous. When no systemic signal
+    trips, the decision allows the run and lists the per-model anomalies to
+    isolate (``isolated``) or that a scoped override accepted
+    (``overridden``); the caller decides how isolation is applied.
     """
     if policy is None:
         policy = QuarantinePolicy()
@@ -163,9 +346,16 @@ def evaluate_quarantine(
         raise QuarantineConfigError(
             f"force_override must be a bool, got {force_override!r}"
         )
+    if force_override:
+        raise QuarantineConfigError(
+            "blanket force_override was removed: name the models to accept "
+            "in override_models and give an override_reason; a systemic "
+            "trip cannot be overridden"
+        )
     candidate = _require_snapshot(candidate, "candidate")
     if previous is not None:
         previous = _require_snapshot(previous, "previous")
+    override_slugs = _validate_overrides(override_models, override_reason, _index(candidate))
 
     old_models = _index(previous) if previous is not None else {}
     new_models = _index(candidate)
@@ -185,12 +375,31 @@ def evaluate_quarantine(
 
     common = sorted(set(old_models) & set(new_models))
     paired: list[tuple[float, float]] = []
+    anomalies: list[ModelAnomaly] = []
+    anomalous_slugs: set[str] = set()
+    collapse_slugs: set[str] = set()
+    priced_slugs = 0
     for slug in common:
-        old_price = _price(old_models[slug])
-        new_price = _price(new_models[slug])
-        if old_price is None or new_price is None:
-            continue
-        paired.append((old_price, new_price))
+        old_spec = old_models[slug]
+        new_spec = new_models[slug]
+        old_price = _price_field(old_spec, "input_cost_per_million_usd")
+        new_price = _price_field(new_spec, "input_cost_per_million_usd")
+        if old_price is not None and new_price is not None:
+            paired.append((old_price, new_price))
+        if any(
+            _price_field(old_spec, field_name) is not None
+            for field_name in PRICE_FIELDS
+        ):
+            priced_slugs += 1
+        found = _model_anomalies(old_spec, new_spec, policy)
+        if found:
+            anomalous_slugs.add(slug)
+            anomalies.extend(found)
+            if any(
+                anomaly.metric.endswith(("_price_drop", "_price_removed"))
+                for anomaly in found
+            ):
+                collapse_slugs.add(slug)
 
     old_median = median([old for old, _ in paired]) if paired else 0.0
     new_median = median([new for _, new in paired]) if paired else 0.0
@@ -211,34 +420,75 @@ def evaluate_quarantine(
             continue
         drop = (old_price - new_price) / old_price
         worst_drop = max(worst_drop, drop)
+
+    share = len(collapse_slugs) / priced_slugs if priced_slugs else 0.0
+    widespread = share > policy.max_anomalous_model_ratio
     price_signal = QuarantineSignal(
         metric=PRICE_DROP_METRIC,
         observed=_round(worst_drop),
         threshold=policy.max_price_drop_ratio,
-        tripped=worst_drop > policy.max_price_drop_ratio,
+        # A large worst drop blocks the run only when price collapses are
+        # too widespread to isolate; a lone bad price is isolated instead.
+        tripped=worst_drop > policy.max_price_drop_ratio and widespread,
+    )
+    share_signal = QuarantineSignal(
+        metric=ANOMALOUS_SHARE_METRIC,
+        observed=_round(share),
+        threshold=policy.max_anomalous_model_ratio,
+        tripped=widespread and bool(collapse_slugs),
     )
 
-    signals = (model_signal, median_signal, price_signal)
+    signals = (model_signal, median_signal, price_signal, share_signal)
     tripped = [signal for signal in signals if signal.tripped]
-    report: QuarantineReport | None = None
+    anomalies_t = tuple(anomalies)
     if tripped:
         first = tripped[0]
         report = QuarantineReport(
-            reason=_reason(first, old_count, new_count),
+            reason=_reason(
+                first,
+                old_count,
+                new_count,
+                len(collapse_slugs),
+                priced_slugs,
+            ),
             metric=first.metric,
             observed=first.observed,
             threshold=first.threshold,
             snapshot_id=candidate.snapshot_id,
         )
+        return QuarantineDecision(
+            allowed=False,
+            force_override=False,
+            report=report,
+            signals=signals,
+            anomalies=anomalies_t,
+        )
+    isolated = tuple(
+        anomaly for anomaly in anomalies_t
+        if anomaly.canonical_slug not in override_slugs
+    )
+    overridden = tuple(
+        anomaly for anomaly in anomalies_t
+        if anomaly.canonical_slug in override_slugs
+    )
     return QuarantineDecision(
-        allowed=report is None or force_override,
-        force_override=force_override,
-        report=report,
+        allowed=True,
+        force_override=False,
+        report=None,
         signals=signals,
+        anomalies=anomalies_t,
+        isolated=isolated,
+        overridden=overridden,
     )
 
 
-def _reason(signal: QuarantineSignal, old_count: int, new_count: int) -> str:
+def _reason(
+    signal: QuarantineSignal,
+    old_count: int,
+    new_count: int,
+    anomalous_count: int,
+    priced_count: int,
+) -> str:
     if signal.metric == MODEL_COUNT_METRIC:
         return (
             f"model count fell from {old_count} to {new_count} "
@@ -249,9 +499,17 @@ def _reason(signal: QuarantineSignal, old_count: int, new_count: int) -> str:
             "median input price rose "
             f"{signal.observed:g}x, above the {signal.threshold:g}x ceiling"
         )
+    if signal.metric == PRICE_DROP_METRIC:
+        return (
+            f"largest input price drop was {signal.observed:.1%}, "
+            f"above the {signal.threshold:.0%} ceiling, and price collapses "
+            f"cover {anomalous_count} of {priced_count} priced models, too "
+            "widespread to isolate"
+        )
     return (
-        f"largest input price drop was {signal.observed:.1%}, "
-        f"above the {signal.threshold:.0%} ceiling"
+        f"price collapses cover {anomalous_count} of {priced_count} priced "
+        f"models ({signal.observed:.1%}), above the {signal.threshold:.0%} "
+        "ceiling for isolated quarantine"
     )
 
 
@@ -271,9 +529,11 @@ def enforce_quarantine(decision: QuarantineDecision) -> None:
 
 
 __all__ = [
+    "ANOMALOUS_SHARE_METRIC",
     "MEDIAN_JUMP_METRIC",
     "MODEL_COUNT_METRIC",
     "PRICE_DROP_METRIC",
+    "ModelAnomaly",
     "QuarantineDecision",
     "QuarantinePolicy",
     "QuarantineSignal",
