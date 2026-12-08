@@ -5,10 +5,14 @@ on:
     - cron: "17 6 * * *"
   workflow_dispatch:
     inputs:
-      force_override:
-        description: "Accept the snapshot even when the anomaly quarantine trips"
-        type: boolean
-        default: false
+      override_models:
+        description: "Comma-separated canonical slugs whose quarantined price changes this run may accept (requires override_reason; never bypasses a systemic trip)"
+        type: string
+        default: ""
+      override_reason:
+        description: "Why the named models may be accepted despite the quarantine (kept in the run summary)"
+        type: string
+        default: ""
 
 permissions:
   contents: write
@@ -37,10 +41,10 @@ jobs:
     if: github.ref == 'refs/heads/main'
     steps:
       - name: Check out the repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Install Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: "3.11"
           cache: pip
@@ -59,7 +63,8 @@ jobs:
       - name: Run the dual-source sync
         id: sync
         env:
-          FORCE_OVERRIDE: ${{ inputs.force_override == true }}
+          OVERRIDE_MODELS: ${{ inputs.override_models }}
+          OVERRIDE_REASON: ${{ inputs.override_reason }}
           AS_OF_DATE: ${{ steps.clock.outputs.as_of_date }}
           SNAPSHOT_ID: ${{ steps.clock.outputs.snapshot_id }}
         run: |
@@ -68,11 +73,12 @@ jobs:
           import json
           import os
           import sys
+          import time
           import urllib.error
           from pathlib import Path
 
           from llmcostledger import sdk, sources
-          from llmcostledger.errors import CostLedgerError, QuarantineTrippedError
+          from llmcostledger.errors import BoundedIOError, CostLedgerError, QuarantineTrippedError
           from llmcostledger.io_guard import fetch_bounded_bytes
 
           max_bytes = int(os.environ["MAX_FEED_BYTES"])
@@ -80,19 +86,33 @@ jobs:
           headers = {"User-Agent": "llmcostledger-daily-sync"}
           latest_path = Path(os.environ["LATEST_PATH"])
           candidate_path = Path(os.environ["CANDIDATE_PATH"])
-          force = os.environ.get("FORCE_OVERRIDE", "").strip().lower() == "true"
+          override_models = {
+              slug.strip()
+              for slug in os.environ.get("OVERRIDE_MODELS", "").split(",")
+              if slug.strip()
+          }
+          override_reason = os.environ.get("OVERRIDE_REASON", "").strip() or None
 
           def record(lines):
               with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as handle:
                   handle.write("\n".join(lines) + "\n")
 
+          def fetch_feed(url):
+              # One bounded retry for a transient feed failure. A second
+              # failure ends the run and is counted by the Dead-Man's Switch.
+              last_exc = None
+              for attempt in range(2):
+                  try:
+                      return fetch_bounded_bytes(url, max_bytes, timeout_s, headers)
+                  except (BoundedIOError, urllib.error.HTTPError) as exc:
+                      last_exc = exc
+                      if attempt == 0:
+                          time.sleep(5)
+              raise last_exc
+
           try:
-              openrouter_payload = json.loads(
-                  fetch_bounded_bytes(os.environ["OPENROUTER_FEED"], max_bytes, timeout_s, headers)
-              )
-              litellm_payload = json.loads(
-                  fetch_bounded_bytes(os.environ["LITELLM_FEED"], max_bytes, timeout_s, headers)
-              )
+              openrouter_payload = json.loads(fetch_feed(os.environ["OPENROUTER_FEED"]))
+              litellm_payload = json.loads(fetch_feed(os.environ["LITELLM_FEED"]))
               # The baseline is the CURRENT active snapshot: quarantine and
               # the diff compare the candidate against what is live now, not
               # against the lagging previous snapshot kept for the site.
@@ -104,10 +124,11 @@ jobs:
                   as_of_date=os.environ["AS_OF_DATE"],
                   snapshot_id=os.environ["SNAPSHOT_ID"],
                   output_path=candidate_path,
-                  force_override=force,
+                  override_models=override_models,
+                  override_reason=override_reason,
               )
           except QuarantineTrippedError as exc:
-              record(["### Daily sync blocked by the quarantine", "", f"- {exc}", "", f"- force_override: {force}"])
+              record(["### Daily sync blocked by the quarantine", "", f"- {exc}", "", f"- override models: {sorted(override_models) or 'none'}"])
               print(f"quarantine blocked the sync: {exc}", file=sys.stderr)
               raise SystemExit(1)
           except (CostLedgerError, urllib.error.HTTPError, json.JSONDecodeError) as exc:
@@ -119,6 +140,9 @@ jobs:
           # ignores snapshot id and run timestamps), so a day with identical
           # pricing data produces changed=false and no commit churn.
           changed = previous is None or not result.diff.is_empty
+          held_slugs = sorted(
+              {entry.canonical_slug for entry in result.quarantine if entry.status == "quarantined"}
+          )
           record(
               [
                   "### Daily sync result",
@@ -126,10 +150,17 @@ jobs:
                   f"- snapshot: `{result.snapshot.snapshot_id}` (as of {result.snapshot.as_of_date})",
                   f"- models: {len(result.snapshot.models)}",
                   f"- quarantine allowed: {result.decision.allowed}",
-                  f"- force_override: {force}",
+                  f"- override models: {sorted(override_models) or 'none'}",
+                  f"- models held back as stale: {held_slugs or 'none'}",
                   f"- skipped records: {len(result.skipped)}",
                   f"- changes: {len(result.diff.price_changes) + len(result.diff.structural_changes)}",
                   f"- changed against current snapshot: {changed}",
+              ]
+              + [
+                  f"- {entry.status}: {entry.canonical_slug} {entry.field} "
+                  f"{entry.previous_value} -> {entry.candidate_value} "
+                  f"(change_ratio {entry.change_ratio}, source {entry.source}): {entry.reason}"
+                  for entry in result.quarantine
               ]
           )
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
@@ -277,8 +308,9 @@ jobs:
                   f"The `daily-sync` workflow has failed {streak} consecutive runs.\n\n"
                   f"- latest run: {os.environ['RUN_URL']}\n"
                   f"- threshold: {THRESHOLD}\n\n"
-                  "Investigate the run log, then re-run with `force_override` only when the "
-                  "price change is real. This issue closes automatically after a passing run.\n"
+                  "Investigate the run log, then re-run with `override_models` naming the "
+                  "affected models only when the price change is real. This issue closes "
+                  "automatically after a passing run.\n"
               )
               if open_issues:
                   api("POST", f"/repos/{REPO}/issues/{open_issues[0]['number']}/comments", {"body": body})
