@@ -232,7 +232,7 @@ def test_verified_legitimate_price_cut_is_accepted():
     assert _by_slug(result.snapshot)["model-x"].input_cost_per_million_usd == 2.0
     assert result.snapshot.quarantine == ()
     assert len(result.quarantine) == 1
-    assert result.quarantine[0].status == "verified"
+    assert result.quarantine[0].status == "corroborated"
     assert result.quarantine[0].canonical_slug == "model-x"
     changes = [
         change
@@ -700,7 +700,7 @@ def test_latest_api_marks_stale_models():
     by_slug = {model["canonical_slug"]: model for model in payload["models"]}
     assert by_slug["model-x"]["price_status"] == "stale_quarantined"
     assert by_slug["model-x"]["pricing"]["input_per_million_usd"] == 10.0
-    assert by_slug["filler-00"]["price_status"] == "verified"
+    assert by_slug["filler-00"]["price_status"] == "accepted"
 
 
 def test_model_page_marks_stale_price():
@@ -771,7 +771,7 @@ def test_hf_export_marks_stale_rows(tmp_path):
     snapshot = _quarantined_snapshot()
     rows = {row["canonical_slug"]: row for row in snapshot_rows(snapshot)}
     assert rows["model-x"]["price_status"] == "stale_quarantined"
-    assert rows["filler-00"]["price_status"] == "verified"
+    assert rows["filler-00"]["price_status"] == "accepted"
     result = export_snapshot(snapshot, tmp_path / "hf", parquet=False)
     manifest = json.loads(
         (tmp_path / "hf" / "dataset_manifest.json").read_text()

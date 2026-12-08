@@ -136,6 +136,7 @@ def test_verify_accepts_the_seed_snapshot() -> None:
         "cache_read_not_above_input",
         "context_windows",
         "quarantine_consistent",
+        "acceptance_consistent",
     ]
 
 
@@ -875,7 +876,10 @@ def test_cli_breakeven_json_matches_sdk(capsys: pytest.CaptureFixture[str]) -> N
     payload = json.loads(capsys.readouterr().out)
     offer = sdk.default_gpu_options()[0]
     expected = sdk.breakeven_report(
-        _spec(), offer, daily_token_volume=50_000_000.0
+        _spec(),
+        offer,
+        daily_token_volume=50_000_000.0,
+        snapshot=sdk.load_seed_snapshot(),
     )
     assert payload == expected
 

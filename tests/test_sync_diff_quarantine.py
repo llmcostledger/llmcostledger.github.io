@@ -33,7 +33,10 @@ from llmcostledger.errors import (
 from llmcostledger.models import DailySnapshot, ModelSpec, QuarantineReport
 from llmcostledger.quarantine import (
     ANOMALOUS_SHARE_METRIC,
+    JUMP_SHARE_METRIC,
+    MEDIAN_CACHE_JUMP_METRIC,
     MEDIAN_JUMP_METRIC,
+    MEDIAN_OUTPUT_JUMP_METRIC,
     MODEL_COUNT_METRIC,
     PRICE_DROP_METRIC,
     QuarantineDecision,
@@ -618,7 +621,12 @@ def test_median_jump_above_ten_x_trips():
     assert decision.report.observed == pytest.approx(10.5)
 
 
-def test_median_jump_exactly_ten_x_passes():
+def test_catalog_wide_ten_x_jump_trips_on_breadth():
+    # Every model repriced to the same 20.0: the median input ratio is
+    # exactly 10 (the median signal alone would not trip), but a jump of
+    # more than 2x on every model in the catalog is the breadth signal's
+    # case: no genuine overnight event reprices the whole catalog at
+    # once, so the run fails closed.
     previous = _snapshot(
         [
             _spec("model-a", input_cost=1.0),
@@ -635,7 +643,10 @@ def test_median_jump_exactly_ten_x_passes():
         snapshot_id="snap-2",
     )
     decision = evaluate_quarantine(previous, candidate)
-    assert decision.allowed is True
+    assert decision.allowed is False
+    assert decision.report is not None
+    assert decision.report.metric == JUMP_SHARE_METRIC
+    assert decision.report.observed == pytest.approx(1.0)
 
 
 def test_blanket_force_override_is_rejected():
@@ -672,8 +683,11 @@ def test_first_snapshot_is_never_quarantined():
     assert [signal.metric for signal in decision.signals] == [
         MODEL_COUNT_METRIC,
         MEDIAN_JUMP_METRIC,
+        MEDIAN_OUTPUT_JUMP_METRIC,
+        MEDIAN_CACHE_JUMP_METRIC,
         PRICE_DROP_METRIC,
         ANOMALOUS_SHARE_METRIC,
+        JUMP_SHARE_METRIC,
     ]
 
 

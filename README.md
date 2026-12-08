@@ -135,25 +135,40 @@ The sync job reads the two public price feeds with a 16 MB byte cap and a 30 s
 timeout each (one bounded retry per feed), merges them through the alias
 resolver (LiteLLM wins on a conflict), and runs the anomaly quarantine. The
 quarantine works at two levels. It blocks the whole snapshot when the failure
-looks systemic: the model count drops by more than 35%, the median input price
-across the models present in both snapshots increases by a factor of more than
-10, or price drops and removals cover more than 5% of the priced models.
+looks systemic: the model count drops by more than 35%, the median input,
+output or cache-read price across the models present in both snapshots moves
+by a factor of more than 10, price drops and removals cover more than 5% of
+the priced models, or more than 25% of the priced models move by more than
+2x on some price field in either direction (the signature of a feed-wide
+unit or scaling error, which the per-model ceilings below cannot see).
 Below that ceiling, a single model's anomalous price no longer blocks the
 run: an input, output or cache-read price that drops by more than 35%, jumps
 by more than 10x, or disappears is held back. The accepted snapshot keeps the
 model's last accepted record, the snapshot's quarantine ledger records the
 held-back candidate value with its source and reason, and the site and JSON
-API mark the model `stale_quarantined` until the price is verified. A held
-price is accepted when the other feed independently reports the same value
-in a later run, or when a manual run names the model in `override_models`
-together with an `override_reason`. There is no blanket override: a systemic
+API mark the model `stale_quarantined`. A held price is accepted when the
+other feed independently reports the same value in a later run, or when a
+manual run names the model in `override_models` together with an
+`override_reason`. An accepted anomaly is recorded in the snapshot's
+acceptance ledger, with the override reason for overridden prices, and the
+model is marked `corroborated` (the second feed confirmed the value) or
+`overridden`. Every other model is marked `accepted`, which claims nothing
+beyond acceptance from the feeds; no price is labelled verified unless a
+second feed actually confirmed it. There is no blanket override: a systemic
 trip cannot be overridden, and the old `force_override` input was removed.
 
 The workflow is the only clock adapter: it stamps `as_of_date` and `snapshot_id`
 from `date -u` and passes them in, so the library never reads the wall clock. A
 blocked run fails with the reason in the job summary and writes no snapshot. An
-accepted run rotates `data/latest_snapshot.json` into `data/previous_snapshot.json`,
-commits the new snapshot to `main`, and dispatches the Pages deploy.
+accepted run rotates `data/latest_snapshot.json` into `data/previous_snapshot.json`
+when the snapshot itself changed — accepted prices moved, or a model was held,
+released, corroborated or overridden — and commits it to `main`, dispatching
+the Pages deploy. Every successful run, including one that changed nothing,
+also refreshes `sync_status.json` at the repository root with the run date,
+the live snapshot id and the outcome (`changed`, `quarantine_changed` or
+`unchanged`), so a successful no-change run is distinguishable from a run
+that never happened; the record is date-grained, so a repeat run on the same
+day with the same outcome leaves it byte-identical and creates no commit.
 
 ### Dead-Man's Switch
 
