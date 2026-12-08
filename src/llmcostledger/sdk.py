@@ -775,6 +775,45 @@ def verify_snapshot(snapshot: DailySnapshot) -> VerificationReport:
         )
     )
 
+    # The ledgers must agree with the values actually published: a held
+    # field is published at the entry's previous value, an accepted field
+    # at its candidate value. A ledger that names the right models with
+    # the wrong numbers would otherwise pass every check above while the
+    # published prices silently differ from the recorded decision.
+    spec_by_slug = {spec.canonical_slug: spec for spec in snapshot.models}
+    ledger_value_problems: list[str] = []
+    for entry in snapshot.quarantine:
+        spec = spec_by_slug.get(entry.canonical_slug)
+        if spec is None:
+            continue  # already reported by quarantine_consistent
+        published = getattr(spec, entry.field)
+        if published != entry.previous_value:
+            ledger_value_problems.append(
+                f"{entry.canonical_slug}.{entry.field} is published as "
+                f"{published!r} but the quarantine entry holds it at "
+                f"{entry.previous_value!r}"
+            )
+    for entry in snapshot.acceptance:
+        spec = spec_by_slug.get(entry.canonical_slug)
+        if spec is None:
+            continue  # already reported by acceptance_consistent
+        published = getattr(spec, entry.field)
+        if published != entry.candidate_value:
+            ledger_value_problems.append(
+                f"{entry.canonical_slug}.{entry.field} is published as "
+                f"{published!r} but the acceptance entry records the "
+                f"accepted value {entry.candidate_value!r}"
+            )
+    checks.append(
+        CheckResult(
+            "ledger_values_match",
+            not ledger_value_problems,
+            "published prices match the quarantine and acceptance ledgers"
+            if not ledger_value_problems
+            else "; ".join(ledger_value_problems),
+        )
+    )
+
     return VerificationReport(
         snapshot_id=snapshot.snapshot_id,
         as_of_date=snapshot.as_of_date,
@@ -782,6 +821,67 @@ def verify_snapshot(snapshot: DailySnapshot) -> VerificationReport:
         digest=snapshot_digest(snapshot),
         checks=tuple(checks),
     )
+
+
+def deployed_snapshot_id(payload: object) -> str | None:
+    """The snapshot id a published latest.json payload reports, or None.
+
+    Accepts the API envelope (``snapshot.snapshot_id``) and a bare
+    snapshot object (``snapshot_id``). Anything else — a missing key, a
+    non-string value, a non-object payload — yields None rather than an
+    error: this reads data published by an older or newer site build,
+    and a probe must not fail on a shape it does not recognize.
+    """
+    if not isinstance(payload, Mapping):
+        return None
+    block = payload.get("snapshot")
+    if isinstance(block, Mapping):
+        value = block.get("snapshot_id")
+        if isinstance(value, str) and value:
+            return value
+    value = payload.get("snapshot_id")
+    if isinstance(value, str) and value:
+        return value
+    return None
+
+
+def deploy_reconciliation(committed_snapshot_id: str, deployed: str | None) -> str:
+    """Classify the deployed site against the committed snapshot.
+
+    Returns "current" when the site serves the committed snapshot,
+    "stale" when it serves a different one (a Pages deploy is owed),
+    and "unknown" when the deployed id could not be determined. Only
+    "stale" calls for a dispatch: "unknown" must never trigger a deploy
+    on a guess, and "current" needs none.
+    """
+    if deployed is None:
+        return "unknown"
+    if deployed == committed_snapshot_id:
+        return "current"
+    return "stale"
+
+
+def fetch_deployed_snapshot_id(
+    url: str = DEFAULT_LATEST_URL,
+    *,
+    transport: Transport | None = None,
+    max_bytes: int = MAX_LATEST_BYTES,
+    timeout_s: float = DEFAULT_TIMEOUT_S,
+) -> str | None:
+    """Read the live site's latest.json and return its snapshot id.
+
+    Returns None on any fetch or parse failure. Reconciliation is a
+    probe hosted inside another run; a site that cannot be read is
+    "unknown", never a reason to fail the host run or to dispatch a
+    deploy on a guess.
+    """
+    fetch = transport if transport is not None else default_transport
+    try:
+        raw = fetch(url, max_bytes=max_bytes, timeout_s=timeout_s)
+        payload = _decode_json(raw, f"payload from {url}")
+    except (CostLedgerError, OSError, ValueError):
+        return None
+    return deployed_snapshot_id(payload)
 
 
 def _latest_timestamp(now: datetime) -> str:
@@ -955,6 +1055,9 @@ __all__ = [
     "default_gpu_options",
     "default_site_config",
     "default_transport",
+    "deploy_reconciliation",
+    "deployed_snapshot_id",
+    "fetch_deployed_snapshot_id",
     "find_model",
     "load_seed_snapshot",
     "load_snapshot_file",

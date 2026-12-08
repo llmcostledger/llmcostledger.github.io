@@ -137,6 +137,7 @@ def test_verify_accepts_the_seed_snapshot() -> None:
         "context_windows",
         "quarantine_consistent",
         "acceptance_consistent",
+        "ledger_values_match",
     ]
 
 
@@ -1247,6 +1248,7 @@ def test_cli_handlers_all_have_a_command() -> None:
         "diff",
         "build-site",
         "verify",
+        "deploy-check",
     }
 
 
