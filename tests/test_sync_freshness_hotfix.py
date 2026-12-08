@@ -16,10 +16,20 @@ scripts/deploy_reconcile.py, which compares the committed snapshot id
 AND the complete committed sync status record against the live
 latest.json. These tests exercise the helper's decision logic directly
 and pin the workflow structure that routes every case through it.
+
+Correction (same hotfix, after review): the commit outcome is an
+explicit input to the dispatch decision. A successful new commit is
+itself evidence that a deploy is owed, so "unknown" no longer
+suppresses the dispatch when the run just committed; without a new
+commit only "stale" dispatches. The dispatch itself moved into the
+helper behind an injectable command, and the behavioral tests at the
+end of this file assert, for every row of the corrected decision
+table, whether the deployment command was invoked.
 """
 
 import importlib.util
 import json
+import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -37,6 +47,8 @@ STATUS = {
     "quarantined_models": ["gpt-oss-20b"],
     "quarantined_field_count": 1,
 }
+
+OLDER_STATUS = dict(STATUS, last_success_date="2026-12-07")
 
 
 def payload(snapshot_id="snap-1", status=STATUS):
@@ -215,30 +227,38 @@ def test_workflow_recovery_dispatch_cannot_block_the_sync():
 
 def test_ensure_step_runs_on_every_successful_sync():
     # Covers "previous deploy failed, this run changed nothing": the
-    # step is gated on the sync outcome alone, not on this run having
-    # committed, so recovery happens even on an unchanged day.
+    # step is gated on the sync outcome alone, so recovery happens
+    # even on an unchanged day. The commit outcome is an input to the
+    # helper's decision (passed as data), never part of the gate.
     workflow = _workflow()
     block = _step_block(workflow, "Ensure the deployed site matches the committed state")
-    assert "if: steps.sync.outcome == 'success'" in block
-    assert "steps.commit.outputs" not in block
+    gates = [ln.strip() for ln in block.splitlines() if ln.strip().startswith("if:")]
+    assert gates == ["if: steps.sync.outcome == 'success'"]
+    assert "steps.commit.outputs.committed" in block
     assert "steps.sync.outputs.changed" not in block
     commit_at = workflow.index("- name: Commit the accepted snapshot")
+    verify_at = workflow.index("- name: Verify the candidate snapshot")
     ensure_at = workflow.index("- name: Ensure the deployed site matches the committed state")
     assert ensure_at > commit_at
+    assert ensure_at > verify_at
 
 
-def test_ensure_step_uses_the_helper_with_a_bounded_retry():
+def test_ensure_step_delegates_the_decision_and_dispatch_to_the_helper():
     block = _step_block(
         _workflow(), "Ensure the deployed site matches the committed state"
     )
     assert "scripts/deploy_reconcile.py" in block
     assert '--sync-status sync_status.json' in block
-    # Only a proven mismatch dispatches; unknown and current do not.
-    assert 'if [ "$state" != "stale" ]' in block
-    # Bounded retry with a visible failure on exhaustion.
-    assert "for attempt in 1 2" in block
-    assert "deploy dispatch attempt $attempt failed" in block
-    assert block.rstrip().endswith("exit 1")
+    # The commit outcome and the deployment command are the helper's
+    # inputs; the bounded retry lives in the helper now (covered by
+    # the behavioral tests), not in a shell loop around the state.
+    assert '--committed "${COMMITTED:-false}"' in block
+    assert "--dispatch-command gh workflow run deploy_pages.yml --ref main" in block
+    assert 'if [ "$state" != "stale" ]' not in block
+    assert "for attempt in 1 2" not in block
+    # A helper failure (dispatch exhausted, broken committed input)
+    # still fails the step visibly after the summary is written.
+    assert 'exit "$rc"' in block
 
 
 def test_status_only_commits_still_happen_and_rotation_is_untouched():
@@ -310,3 +330,270 @@ def test_built_latest_json_matches_the_committed_state(tmp_path):
     # exactly the stale case the consolidated step must catch.
     deployed["sync_status"] = dict(status, last_success_date="2026-12-07")
     assert helper.decide(seed.snapshot_id, status, deployed) == "stale"
+
+
+# ---------------------------------------------------------------------------
+# Correction: the commit outcome is an input to the dispatch decision
+#
+# A successful new commit (fresh snapshot or status-only) is itself
+# evidence that a deploy is owed, so an unreadable or malformed live
+# API ("unknown") must not suppress it. Without a new commit, only a
+# proven mismatch ("stale") dispatches a recovery deploy. These tests
+# are behavioral: a recording fake stands in for the deployment
+# command, and each row asserts whether it was invoked.
+# ---------------------------------------------------------------------------
+
+
+class FakeDispatch:
+    """A recording stand-in for the deployment command.
+
+    Each call pops the next scripted result; once the script runs out
+    it returns ``default``. ``calls`` counts every invocation, which is
+    what the decision-table assertions check.
+    """
+
+    def __init__(self, results=(), default=True):
+        self.calls = 0
+        self._results = list(results)
+        self._default = default
+
+    def __call__(self):
+        self.calls += 1
+        if self._results:
+            return self._results.pop(0)
+        return self._default
+
+
+def _ensure(committed, deployed_payload, dispatch):
+    state = helper.decide("snap-1", STATUS, deployed_payload)
+    ok = helper.ensure_deployed(
+        state,
+        committed=committed,
+        dispatch=dispatch,
+        delay_s=0,
+        sleep=lambda seconds: None,
+    )
+    return state, ok
+
+
+def test_dispatch_decision_table():
+    assert helper.should_dispatch(committed=True, state="current") is False
+    assert helper.should_dispatch(committed=True, state="stale") is True
+    assert helper.should_dispatch(committed=True, state="unknown") is True
+    assert helper.should_dispatch(committed=False, state="stale") is True
+    assert helper.should_dispatch(committed=False, state="unknown") is False
+    assert helper.should_dispatch(committed=False, state="current") is False
+
+
+def test_committed_and_current_dispatches_nothing():
+    dispatch = FakeDispatch()
+    state, ok = _ensure(True, payload(), dispatch)
+    assert state == "current"
+    assert ok is True
+    assert dispatch.calls == 0
+
+
+def test_committed_and_stale_dispatches_once():
+    dispatch = FakeDispatch()
+    state, ok = _ensure(True, payload(status=OLDER_STATUS), dispatch)
+    assert state == "stale"
+    assert ok is True
+    assert dispatch.calls == 1
+
+
+def test_committed_and_unavailable_api_still_dispatches():
+    # The correction defect: the run committed, then the live API went
+    # unreadable. The commit alone proves a deploy is owed.
+    dispatch = FakeDispatch()
+    state, ok = _ensure(True, None, dispatch)
+    assert state == "unknown"
+    assert ok is True
+    assert dispatch.calls == 1
+
+
+def test_committed_and_malformed_live_api_still_dispatches():
+    # A body that is not JSON at all: the fetch layer yields no
+    # payload, which is the same "unknown" as a network failure.
+    not_json = lambda url, max_bytes, timeout_s: b"<html>not json</html>"
+    deployed = helper.fetch_payload("https://example.test/x", transport=not_json)
+    assert deployed is None
+    dispatch = FakeDispatch()
+    state, ok = _ensure(True, deployed, dispatch)
+    assert state == "unknown"
+    assert ok is True
+    assert dispatch.calls == 1
+    # A payload whose status record is the wrong shape is malformed
+    # too, and must not suppress the owed deploy either.
+    dispatch = FakeDispatch()
+    state, ok = _ensure(True, payload(status="garbage"), dispatch)
+    assert state == "unknown"
+    assert ok is True
+    assert dispatch.calls == 1
+
+
+def test_uncommitted_and_stale_dispatches_recovery():
+    dispatch = FakeDispatch()
+    state, ok = _ensure(False, payload(status=OLDER_STATUS), dispatch)
+    assert state == "stale"
+    assert ok is True
+    assert dispatch.calls == 1
+
+
+def test_uncommitted_and_unknown_dispatches_nothing():
+    # No new commit and no readable live state: a probe that cannot
+    # read the site must not trigger a recovery deploy on a guess.
+    dispatch = FakeDispatch()
+    state, ok = _ensure(False, None, dispatch)
+    assert state == "unknown"
+    assert ok is True
+    assert dispatch.calls == 0
+
+
+def test_uncommitted_and_current_dispatches_nothing():
+    dispatch = FakeDispatch()
+    state, ok = _ensure(False, payload(), dispatch)
+    assert state == "current"
+    assert ok is True
+    assert dispatch.calls == 0
+
+
+def test_dispatch_retries_once_then_succeeds():
+    dispatch = FakeDispatch(results=[False, True])
+    state, ok = _ensure(True, payload(status=OLDER_STATUS), dispatch)
+    assert state == "stale"
+    assert ok is True
+    assert dispatch.calls == 2
+
+
+def test_dispatch_exhaustion_reports_failure():
+    dispatch = FakeDispatch(default=False)
+    state, ok = _ensure(True, payload(status=OLDER_STATUS), dispatch)
+    assert state == "stale"
+    assert ok is False
+    assert dispatch.calls == 2
+
+
+def test_helper_main_dispatches_with_an_injected_command(tmp_path, capsys):
+    snapshot_path, status_path = _write_committed(tmp_path)
+
+    def broken(url, max_bytes, timeout_s):
+        raise OSError("network down")
+
+    # Committed this run, live API down: the owed deploy still fires.
+    dispatch = FakeDispatch()
+    rc = helper.main(
+        [
+            "--snapshot", str(snapshot_path),
+            "--sync-status", str(status_path),
+            "--committed", "true",
+        ],
+        transport=broken,
+        dispatch=dispatch,
+        dispatch_delay_s=0,
+    )
+    assert rc == 0
+    assert capsys.readouterr().out.strip() == "unknown"
+    assert dispatch.calls == 1
+
+    # Nothing committed and the same unreadable API: no dispatch.
+    dispatch = FakeDispatch()
+    rc = helper.main(
+        [
+            "--snapshot", str(snapshot_path),
+            "--sync-status", str(status_path),
+            "--committed", "false",
+        ],
+        transport=broken,
+        dispatch=dispatch,
+        dispatch_delay_s=0,
+    )
+    assert rc == 0
+    assert capsys.readouterr().out.strip() == "unknown"
+    assert dispatch.calls == 0
+
+
+def test_helper_main_returns_failure_when_dispatch_is_exhausted(tmp_path, capsys):
+    snapshot_path, status_path = _write_committed(tmp_path)
+    deployed = payload(status=OLDER_STATUS)
+    transport = lambda url, max_bytes, timeout_s: json.dumps(deployed).encode()
+    dispatch = FakeDispatch(default=False)
+    rc = helper.main(
+        [
+            "--snapshot", str(snapshot_path),
+            "--sync-status", str(status_path),
+            "--committed", "true",
+        ],
+        transport=transport,
+        dispatch=dispatch,
+        dispatch_delay_s=0,
+    )
+    assert rc == 1
+    assert capsys.readouterr().out.strip() == "stale"
+    assert dispatch.calls == 2
+
+
+def test_helper_main_runs_a_stub_dispatch_command(tmp_path, capsys):
+    snapshot_path, status_path = _write_committed(tmp_path)
+    marker = tmp_path / "dispatch_marker.txt"
+    stub = tmp_path / "stub_dispatch.py"
+    stub.write_text(
+        "import sys\n"
+        "with open(sys.argv[1], 'a', encoding='utf-8') as handle:\n"
+        "    handle.write('dispatched\\n')\n"
+        "raise SystemExit(int(sys.argv[2]))\n",
+        encoding="utf-8",
+    )
+
+    def broken(url, max_bytes, timeout_s):
+        raise OSError("network down")
+
+    base = [
+        "--snapshot", str(snapshot_path),
+        "--sync-status", str(status_path),
+    ]
+    command = ["--dispatch-command", sys.executable, str(stub), str(marker), "0"]
+
+    # Committed, live API down: the stub command runs exactly once.
+    rc = helper.main(
+        base + ["--committed", "true"] + command,
+        transport=broken,
+        dispatch_delay_s=0,
+    )
+    assert rc == 0
+    assert capsys.readouterr().out.strip() == "unknown"
+    assert marker.read_text(encoding="utf-8").splitlines() == ["dispatched"]
+
+    # Nothing committed, same unreadable API: the stub never runs.
+    marker.unlink()
+    rc = helper.main(
+        base + ["--committed", "false"] + command,
+        transport=broken,
+        dispatch_delay_s=0,
+    )
+    assert rc == 0
+    assert capsys.readouterr().out.strip() == "unknown"
+    assert not marker.exists()
+
+
+def test_helper_main_json_report_includes_the_decision(tmp_path, capsys):
+    snapshot_path, status_path = _write_committed(tmp_path)
+
+    def broken(url, max_bytes, timeout_s):
+        raise OSError("network down")
+
+    rc = helper.main(
+        [
+            "--snapshot", str(snapshot_path),
+            "--sync-status", str(status_path),
+            "--committed", "true",
+            "--json",
+        ],
+        transport=broken,
+        dispatch=FakeDispatch(),
+        dispatch_delay_s=0,
+    )
+    assert rc == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["state"] == "unknown"
+    assert report["committed"] is True
+    assert report["dispatch_owed"] is True

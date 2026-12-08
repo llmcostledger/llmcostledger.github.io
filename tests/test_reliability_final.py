@@ -503,9 +503,12 @@ def test_daily_sync_workflow_reconciles_and_retries_the_dispatch():
     # post-commit decision backed by scripts/deploy_reconcile.py; the
     # pre-sync reconcile step and its deploy-check call are gone. The
     # detailed structure is pinned in test_sync_freshness_hotfix.py.
+    # The bounded retry moved into the helper with the correction, so
+    # the workflow now hands it the deployment command instead of
+    # looping over the state in shell.
     assert "Ensure the deployed site matches the committed state" in workflow
     assert "deploy_reconcile.py" in workflow
-    assert "deploy dispatch attempt" in workflow
+    assert "--dispatch-command gh workflow run deploy_pages.yml" in workflow
 
 
 def test_deploy_workflow_passes_the_sync_status_record():
