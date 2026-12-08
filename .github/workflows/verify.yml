@@ -1,0 +1,112 @@
+name: verify
+
+# The standing quality gate for this repository. It verifies only: it
+# never deploys, publishes, dispatches another workflow, or writes to
+# the repository, and it holds no publishing credentials. Production
+# workflows (daily_sync, deploy_pages, publish_pypi, sync_hf) are
+# unchanged by its existence; this gate exists so a change is proven on
+# both supported interpreters before it can reach them.
+
+on:
+  pull_request:
+  push:
+    branches-ignore: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v5
+
+      - name: Install Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install the package and the verification tools
+        # The hf extra is installed on purpose: the Parquet round-trip
+        # tests skip without pyarrow, and a mandatory leg of this gate
+        # must never pass by skipping.
+        run: python -m pip install ".[dev,hf]" build twine
+
+      - name: Run the full test suite
+        # Includes the JSONL and Parquet round trips, the deterministic
+        # fixture end-to-end sync, the site and API contract tests, and
+        # the deployment-after-commit failure-injection tests.
+        run: python -m pytest tests -q
+
+      - name: Lint
+        run: python -m ruff check src tests
+
+      - name: Build and check the distributions
+        run: |
+          python -m build
+          python -m twine check --strict dist/*
+
+      - name: Smoke check the built package
+        run: |
+          python -m llmcostledger.cli verify
+          python -m llmcostledger.cli build-site --output /tmp/verify-site
+          python -m llmcostledger.cli deploy-check --json
+
+      - name: Replay today's live feeds against the committed snapshot (advisory)
+        # Read-only and advisory: a bad feed day must be visible here,
+        # but it is the daily sync's quarantine, not this gate, that
+        # decides what gets published. The outcome is written to the
+        # step summary either way; the step never fails the gate.
+        continue-on-error: true
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import urllib.error
+          from pathlib import Path
+
+          from llmcostledger import sdk, sources
+          from llmcostledger.errors import CostLedgerError
+          from llmcostledger.io_guard import fetch_bounded_bytes
+
+          summary = Path(os.environ["GITHUB_STEP_SUMMARY"])
+          try:
+              openrouter_payload = json.loads(fetch_bounded_bytes(
+                  "https://openrouter.ai/api/v1/models", 16_000_000, timeout_s=30.0, headers={}
+              ))
+              litellm_payload = json.loads(fetch_bounded_bytes(
+                  "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json",
+                  16_000_000, timeout_s=30.0, headers={},
+              ))
+              previous = sdk.load_snapshot_file("data/latest_snapshot.json")
+              result = sources.sync_sources(
+                  previous,
+                  openrouter_payload,
+                  litellm_payload,
+                  as_of_date=previous.as_of_date,
+                  snapshot_id="ci-replay",
+              )
+              lines = [
+                  "### Live-feed replay (advisory)",
+                  "",
+                  f"- models: {len(result.snapshot.models)}",
+                  f"- quarantine entries: {len(result.snapshot.quarantine)}",
+                  f"- acceptance entries: {len(result.snapshot.acceptance)}",
+              ]
+          except (CostLedgerError, urllib.error.HTTPError, json.JSONDecodeError) as exc:
+              lines = [
+                  "### Live-feed replay (advisory)",
+                  "",
+                  f"- replay did not complete: {type(exc).__name__}: {exc}",
+              ]
+          with summary.open("a", encoding="utf-8") as handle:
+              handle.write("\n".join(lines) + "\n")
+          print("\n".join(lines))
+          PY
