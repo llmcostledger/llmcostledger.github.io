@@ -867,12 +867,20 @@ def render_index_page(
     config: SiteBuildConfig,
     *,
     diff: LedgerDiff | None = None,
+    sync_status: dict[str, object] | None = None,
 ) -> str:
-    """The ledger home page: headline numbers and the full price table."""
+    """The ledger home page: headline numbers and the full price table.
+
+    ``sync_status`` is the daily sync's status record when the build has
+    one: the page then shows the last successful sync date and outcome
+    next to the snapshot date, so a fresh sync over unchanged data is
+    not mistaken for a stale site, or the other way round.
+    """
     snapshot = _require_snapshot(snapshot, "snapshot")
     config = _require_config(config)
     segments = model_segments(snapshot)
     specs = _sorted_specs(snapshot)
+    statuses = _price_statuses(snapshot)
     priced = [spec for spec in specs if has_api_price(spec)]
     cheapest = min(
         priced,
@@ -886,25 +894,36 @@ def render_index_page(
     open_weight_count = sum(
         1 for spec in specs if _find_profile(config, spec.canonical_slug) is not None
     )
-    stats = render_stat_list(
-        [
-            ("Models tracked", str(len(specs))),
+    stat_items: list[tuple[str, str]] = [
+        ("Models tracked", str(len(specs))),
+        (
+            "Cheapest input",
+            format_price(cheapest.input_cost_per_million_usd) + " / 1M"
+            if cheapest
+            else "n/a",
+        ),
+        ("Widest context", humanize_tokens(widest.max_input_tokens) if widest else "n/a"),
+        ("Open-weight profiles", str(open_weight_count)),
+        ("Snapshot", snapshot.as_of_date),
+    ]
+    if sync_status is not None:
+        stat_items.append(
             (
-                "Cheapest input",
-                format_price(cheapest.input_cost_per_million_usd) + " / 1M"
-                if cheapest
-                else "n/a",
-            ),
-            ("Widest context", humanize_tokens(widest.max_input_tokens) if widest else "n/a"),
-            ("Open-weight profiles", str(open_weight_count)),
-            ("Snapshot", snapshot.as_of_date),
-        ]
-    )
+                "Last successful sync",
+                f"{sync_status['last_success_date']} ({sync_status['outcome']})",
+            )
+        )
+    stats = render_stat_list(stat_items)
     rows = []
     for spec in specs:
+        stale_tag = (
+            ' <span class="tag">stale</span>'
+            if statuses[spec.canonical_slug] == "stale_quarantined"
+            else ""
+        )
         rows.append(
             [
-                f'<span class="model">{_model_link(segments, spec)}</span>',
+                f'<span class="model">{_model_link(segments, spec)}</span>' + stale_tag,
                 escape(spec.provider),
                 _price_cell(spec.input_cost_per_million_usd),
                 _price_cell(spec.output_cost_per_million_usd),
@@ -1295,8 +1314,17 @@ def render_latest_api(
     config: SiteBuildConfig,
     *,
     diff: LedgerDiff | None = None,
+    sync_status: dict[str, object] | None = None,
 ) -> str:
-    """The full dataset as deterministic JSON for programmatic consumers."""
+    """The full dataset as deterministic JSON for programmatic consumers.
+
+    When the build carries the daily sync's status record it is copied
+    into the envelope as ``sync_status``: the last successful sync date
+    and outcome are repository facts, published alongside the snapshot
+    they describe, so an API consumer can tell a successful
+    unchanged-data run from a missed one without guessing from the
+    snapshot date alone.
+    """
     snapshot = _require_snapshot(snapshot, "snapshot")
     config = _require_config(config)
     segments = model_segments(snapshot)
@@ -1370,6 +1398,8 @@ def render_latest_api(
         "models": models,
         "changes": _diff_api_payload(diff),
     }
+    if sync_status is not None:
+        payload["sync_status"] = dict(sync_status)
     return json.dumps(payload, sort_keys=True, indent=2, ensure_ascii=False) + "\n"
 
 
@@ -1502,6 +1532,7 @@ def simulator_payload(snapshot: DailySnapshot, config: SiteBuildConfig) -> dict[
     snapshot = _require_snapshot(snapshot, "snapshot")
     config = _require_config(config)
     defaults = config.simulator
+    statuses = _price_statuses(snapshot)
     models = []
     for spec in _sorted_specs(snapshot):
         profile = _find_profile(config, spec.canonical_slug)
@@ -1523,6 +1554,7 @@ def simulator_payload(snapshot: DailySnapshot, config: SiteBuildConfig) -> dict[
                 "input": spec.input_cost_per_million_usd,
                 "output": spec.output_cost_per_million_usd,
                 "cache": spec.cache_read_cost_per_million_usd,
+                "price_status": statuses[spec.canonical_slug],
                 "params_b": (
                     profile.parameter_count_billions if profile is not None else None
                 ),
@@ -1624,9 +1656,27 @@ def render_calculator_page(
         simulation_error = None
 
     gpu = _find_gpu(config, parsed.gpu_id)
+    statuses = _price_statuses(snapshot)
     model_options = [
-        (spec.canonical_slug, spec.display_name) for spec in _sorted_specs(snapshot)
+        (
+            spec.canonical_slug,
+            spec.display_name
+            + (
+                " (stale price)"
+                if statuses[spec.canonical_slug] == "stale_quarantined"
+                else ""
+            ),
+        )
+        for spec in _sorted_specs(snapshot)
     ]
+    stale_note = ""
+    if statuses.get(parsed.model_slug) == "stale_quarantined":
+        stale_note = (
+            '<p class="status bad">This model\'s prices are stale: they are '
+            "the last accepted values, held back by the quarantine while "
+            "the feed reports a change that is not yet verified. The "
+            "numbers below use the held prices.</p>"
+        )
     quant_options = [(quant, quant.upper()) for quant in defaults.quantizations]
     gpu_options = [(option.gpu_id, f"{option.name} at ${option.hourly_usd:.2f}/h") for option in config.gpu_options]
 
@@ -1785,6 +1835,7 @@ def render_calculator_page(
         '<p id="sim-error" class="status bad" hidden></p>'
         f'<p id="out-fit" class="{fit_class}">{escape(fit_text)}</p>'
         f'<p id="out-verdict" class="{verdict_class}">{escape(verdict_text)}</p>'
+        f"{stale_note}"
         '<p class="note">GPU rates are reference rental prices declared in the site '
         "configuration, not live quotes. VRAM is an analytical estimate for "
         "batch 1 with fp16 KV cache.</p>"
@@ -2029,9 +2080,12 @@ def render_badges(
     if segments is None:
         segments = model_segments(snapshot)
     badges: dict[str, str] = {}
+    statuses = _price_statuses(snapshot)
     for spec in _sorted_specs(snapshot):
         segment = segments[spec.canonical_slug]
-        badges[f"/badges/{segment}.svg"] = render_price_badge(spec)
+        badges[f"/badges/{segment}.svg"] = render_price_badge(
+            spec, price_status=statuses[spec.canonical_slug]
+        )
         badges[f"/badges/{segment}-context.svg"] = render_context_badge(spec)
         badges[f"/badges/{segment}-sync.svg"] = render_sync_badge(snapshot)
     return badges
@@ -2069,14 +2123,15 @@ def render_site_files(
     drift: DriftFeed | None = None,
     drift_error: str | None = None,
     include_snapshots: bool = True,
+    sync_status: dict[str, object] | None = None,
 ) -> dict[str, bytes]:
     """Render every file of the site in memory, keyed by relative path."""
     snapshot = _require_snapshot(snapshot, "snapshot")
     config = _require_config(config)
     segments = model_segments(snapshot)
-    latest = render_latest_api(snapshot, config, diff=diff)
+    latest = render_latest_api(snapshot, config, diff=diff, sync_status=sync_status)
     files: dict[str, str] = {
-        "index.html": render_index_page(snapshot, config, diff=diff),
+        "index.html": render_index_page(snapshot, config, diff=diff, sync_status=sync_status),
         "calculator/index.html": render_calculator_page(snapshot, config),
         "changelog/index.html": render_changelog_page(snapshot, config, diff=diff),
         "drift/index.html": render_drift_page(
@@ -2133,6 +2188,7 @@ def build_site(
     diff: LedgerDiff | None = None,
     drift: DriftFeed | None = None,
     drift_error: str | None = None,
+    sync_status: dict[str, object] | None = None,
 ) -> tuple[str, ...]:
     """Render the site and write it atomically; return the written paths.
 
@@ -2140,7 +2196,12 @@ def build_site(
     leaves the existing output directory as it was.
     """
     files = render_site_files(
-        snapshot, config, diff=diff, drift=drift, drift_error=drift_error
+        snapshot,
+        config,
+        diff=diff,
+        drift=drift,
+        drift_error=drift_error,
+        sync_status=sync_status,
     )
     root = Path(output_dir)
     if root.exists() and not root.is_dir():
@@ -2163,6 +2224,7 @@ def build_site_from_snapshots(
     *,
     drift: DriftFeed | None = None,
     drift_error: str | None = None,
+    sync_status: dict[str, object] | None = None,
 ) -> tuple[str, ...]:
     """Build the site from a snapshot pair, diffing them for the changelog."""
     current = _require_snapshot(current, "current")
@@ -2178,6 +2240,7 @@ def build_site_from_snapshots(
         diff=diff,
         drift=drift,
         drift_error=drift_error,
+        sync_status=sync_status,
     )
 
 

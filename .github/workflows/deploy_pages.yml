@@ -57,6 +57,9 @@ jobs:
           if [ -f data/previous_snapshot.json ]; then
             args+=(--previous data/previous_snapshot.json)
           fi
+          if [ -f sync_status.json ]; then
+            args+=(--sync-status sync_status.json)
+          fi
           python -m llmcostledger.cli "${args[@]}"
           ls -l _site | head -20
 
