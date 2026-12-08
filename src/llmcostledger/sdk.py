@@ -571,6 +571,37 @@ def verify_snapshot(snapshot: DailySnapshot) -> VerificationReport:
         )
     )
 
+    slug_set = set(slugs)
+    quarantine_problems: list[str] = []
+    seen_entries: set[tuple[str, str]] = set()
+    for entry in snapshot.quarantine:
+        if entry.canonical_slug not in slug_set:
+            quarantine_problems.append(
+                f"{entry.canonical_slug} is not a model in the snapshot"
+            )
+        if entry.status != "quarantined":
+            quarantine_problems.append(
+                f"{entry.canonical_slug}.{entry.field} has status "
+                f"{entry.status!r}; a stored snapshot may only carry "
+                "quarantined entries"
+            )
+        key = (entry.canonical_slug, entry.field)
+        if key in seen_entries:
+            quarantine_problems.append(
+                f"{entry.canonical_slug}.{entry.field} is recorded twice"
+            )
+        seen_entries.add(key)
+    checks.append(
+        CheckResult(
+            "quarantine_consistent",
+            not quarantine_problems,
+            f"{len(snapshot.quarantine)} held-back price entries, all "
+            "pointing at models in the snapshot"
+            if not quarantine_problems
+            else "; ".join(quarantine_problems),
+        )
+    )
+
     return VerificationReport(
         snapshot_id=snapshot.snapshot_id,
         as_of_date=snapshot.as_of_date,

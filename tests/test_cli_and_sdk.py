@@ -135,6 +135,7 @@ def test_verify_accepts_the_seed_snapshot() -> None:
         "prices_finite_non_negative",
         "cache_read_not_above_input",
         "context_windows",
+        "quarantine_consistent",
     ]
 
 

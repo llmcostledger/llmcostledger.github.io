@@ -43,11 +43,12 @@ ROW_FIELDS: tuple[str, ...] = (
     "aliases",
     "as_of_date",
     "snapshot_id",
+    "price_status",
 )
 
 _INT_FIELDS = frozenset({"max_input_tokens", "max_output_tokens"})
 _STRING_FIELDS = frozenset(
-    {"canonical_slug", "display_name", "provider", "source", "aliases", "as_of_date", "snapshot_id"}
+    {"canonical_slug", "display_name", "provider", "source", "aliases", "as_of_date", "snapshot_id", "price_status"}
 )
 _FLOAT_FIELDS = frozenset(
     {
@@ -83,6 +84,7 @@ def _require_snapshot(value: object, name: str) -> DailySnapshot:
 def snapshot_rows(snapshot: DailySnapshot) -> tuple[dict[str, Any], ...]:
     """One flat row per model, ordered by canonical slug."""
     snapshot = _require_snapshot(snapshot, "snapshot")
+    quarantined = {entry.canonical_slug for entry in snapshot.quarantine}
     rows: list[dict[str, Any]] = []
     for spec in sorted(snapshot.models, key=lambda item: item.canonical_slug):
         rows.append(
@@ -101,6 +103,11 @@ def snapshot_rows(snapshot: DailySnapshot) -> tuple[dict[str, Any], ...]:
                 "aliases": "|".join(spec.aliases),
                 "as_of_date": snapshot.as_of_date,
                 "snapshot_id": snapshot.snapshot_id,
+                "price_status": (
+                    "stale_quarantined"
+                    if spec.canonical_slug in quarantined
+                    else "verified"
+                ),
             }
         )
     return tuple(rows)
@@ -232,6 +239,9 @@ def render_dataset_card(
         "\n"
         "Prices are US dollars per one million tokens; `aliases` joins several\n"
         "names with a pipe character. Missing prices are null rather than zero.\n"
+        "`price_status` is `stale_quarantined` for a model whose prices are the\n"
+        "last accepted values, held back because the latest feed reported an\n"
+        "unverified change; it is `verified` for every other model.\n"
     )
 
 
@@ -248,6 +258,9 @@ def _manifest(
         "snapshot_id": snapshot.snapshot_id,
         "as_of_date": snapshot.as_of_date,
         "row_count": row_count,
+        "quarantined_model_count": len(
+            {entry.canonical_slug for entry in snapshot.quarantine}
+        ),
         "canonical_sha256": digest,
         "fields": list(ROW_FIELDS),
         "formats": ["jsonl", "parquet"] if parquet_status == "available" else ["jsonl"],

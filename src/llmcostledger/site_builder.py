@@ -1035,6 +1035,30 @@ def render_model_page(
         f"<dt>{escape(name)}</dt><dd>{escape(value)}</dd>" for name, value in facts
     )
 
+    held_entries = [
+        entry
+        for entry in snapshot.quarantine
+        if entry.canonical_slug == spec.canonical_slug
+    ]
+    stale_html = ""
+    if held_entries:
+        field_labels = {
+            "input_cost_per_million_usd": "input",
+            "output_cost_per_million_usd": "output",
+            "cache_read_cost_per_million_usd": "cache read",
+        }
+        held_fields = ", ".join(
+            sorted({field_labels.get(entry.field, entry.field) for entry in held_entries})
+        )
+        stale_html = (
+            '<p class="note">Price status: stale. The prices above are the last '
+            "accepted values, held since snapshot "
+            f"{escape(held_entries[0].first_snapshot_id)}, because the latest "
+            f"feed reported an unverified change to the {escape(held_fields)} "
+            "price. The candidate values are recorded in the snapshot "
+            "quarantine ledger and are not published as current prices.</p>"
+        )
+
     if has_api_price(spec):
         try:
             result = simulate(
@@ -1103,6 +1127,7 @@ def render_model_page(
         "</div></section>"
         "<h2>Published terms</h2>"
         f'<dl class="facts">{fact_rows}</dl>'
+        f"{stale_html}"
         "<h2>Cost at the default workload</h2>"
         f"{cost_html}"
         "<h2>Memory and badges</h2>"
@@ -1168,6 +1193,8 @@ def _model_api_record(
     spec: ModelSpec,
     config: SiteBuildConfig,
     segment: str,
+    *,
+    price_status: str = "verified",
 ) -> dict[str, object]:
     profile = _find_profile(config, spec.canonical_slug)
     return {
@@ -1175,6 +1202,7 @@ def _model_api_record(
         "display_name": spec.display_name,
         "provider": spec.provider,
         "source": spec.source,
+        "price_status": price_status,
         "pricing": {
             "input_per_million_usd": spec.input_cost_per_million_usd,
             "output_per_million_usd": spec.output_cost_per_million_usd,
@@ -1217,8 +1245,21 @@ def render_latest_api(
     snapshot = _require_snapshot(snapshot, "snapshot")
     config = _require_config(config)
     segments = model_segments(snapshot)
+    quarantined_slugs = sorted(
+        {entry.canonical_slug for entry in snapshot.quarantine}
+    )
+    quarantined = set(quarantined_slugs)
     models = [
-        _model_api_record(spec, config, segments[spec.canonical_slug])
+        _model_api_record(
+            spec,
+            config,
+            segments[spec.canonical_slug],
+            price_status=(
+                "stale_quarantined"
+                if spec.canonical_slug in quarantined
+                else "verified"
+            ),
+        )
         for spec in _sorted_specs(snapshot)
     ]
     payload: dict[str, object] = {
@@ -1232,6 +1273,8 @@ def render_latest_api(
             "snapshot_id": snapshot.snapshot_id,
             "as_of_date": snapshot.as_of_date,
             "model_count": len(models),
+            "quarantined_model_count": len(quarantined_slugs),
+            "quarantined_models": quarantined_slugs,
         },
         "gpus": [
             {
@@ -1986,12 +2029,22 @@ def render_site_files(
     }
     if include_snapshots:
         files[f"api/v1/snapshots/{slug_segment(snapshot.snapshot_id)}.json"] = latest
+    quarantined = {entry.canonical_slug for entry in snapshot.quarantine}
     for spec in _sorted_specs(snapshot):
         segment = segments[spec.canonical_slug]
         files[f"models/{segment}.html"] = render_model_page(
             snapshot, spec.canonical_slug, config, segments=segments
         )
-        record = _model_api_record(spec, config, segment)
+        record = _model_api_record(
+            spec,
+            config,
+            segment,
+            price_status=(
+                "stale_quarantined"
+                if spec.canonical_slug in quarantined
+                else "verified"
+            ),
+        )
         files[api_model_path(segment).lstrip("/")] = (
             json.dumps(record, sort_keys=True, indent=2, ensure_ascii=False) + "\n"
         )
