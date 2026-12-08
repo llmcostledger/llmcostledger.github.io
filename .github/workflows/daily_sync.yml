@@ -29,8 +29,10 @@ env:
   PREVIOUS_PATH: data/previous_snapshot.json
   LATEST_PATH: data/latest_snapshot.json
   CANDIDATE_PATH: data/latest_snapshot.candidate.json
-  # At the repository root, not under data/, so committing the record
-  # does not by itself trigger a Pages redeploy of unchanged site data.
+  # At the repository root, not under data/, so the deploy workflow's
+  # path filter does not fire on it; the post-commit reconciliation step
+  # in this workflow is what dispatches a deploy for a status-only
+  # commit, after comparing the committed record with the live one.
   SYNC_STATUS_PATH: sync_status.json
   MAX_FEED_BYTES: "16000000"
   FEED_TIMEOUT_S: "30.0"
@@ -55,27 +57,6 @@ jobs:
 
       - name: Install the package
         run: python -m pip install --no-deps .
-
-      - name: Reconcile the deployed site
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          # A snapshot commit whose deploy dispatch failed leaves the
-          # site serving the previous snapshot while the repository
-          # holds the new one, and nothing else notices: a later run
-          # with unchanged data never dispatches a deploy. Compare the
-          # committed snapshot with the one the site actually serves and
-          # dispatch the deploy when they differ. The probe never fails
-          # this step and never dispatches on a guess: an unreadable
-          # site reports "unknown", which is not a dispatch reason.
-          state=$(python -m llmcostledger.cli deploy-check --snapshot data/latest_snapshot.json --json | python -c "import json, sys; print(json.load(sys.stdin)['state'])" || true)
-          state=${state:-unknown}
-          echo "deploy reconciliation state: $state"
-          if [ "$state" = "stale" ]; then
-            gh workflow run deploy_pages.yml --ref main
-            echo "dispatched deploy_pages so the site matches the committed snapshot"
-          fi
 
       - name: Resolve the run clock
         id: clock
@@ -282,18 +263,43 @@ jobs:
           git push origin HEAD:main
           echo "committed=true" >> "$GITHUB_OUTPUT"
 
-      - name: Dispatch the Pages deploy
-        if: steps.commit.outputs.committed == 'true' && steps.sync.outputs.changed == 'true'
+      - name: Ensure the deployed site matches the committed state
+        if: steps.sync.outcome == 'success'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          # The run's single deployment decision, made after the commit
+          # step and covering every case with one comparison: a fresh
+          # snapshot commit, a status-only commit (fresh sync date, same
+          # snapshot), and recovery of a deploy an earlier run failed to
+          # dispatch. The helper compares the committed snapshot id AND
+          # the complete committed sync status record against the live
+          # latest.json. Only a proven mismatch ("stale") dispatches;
+          # "current" needs nothing, and an unreadable or malformed
+          # live response is "unknown", which never dispatches on a
+          # guess and never fails the run. This step runs on every
+          # successful sync, even one that committed nothing, so a
+          # previously failed deploy is retried here instead of waiting
+          # for the next data change.
+          state=$(python scripts/deploy_reconcile.py --snapshot data/latest_snapshot.json --sync-status sync_status.json)
+          echo "deployment reconciliation state: $state"
+          {
+            echo "### Deployment reconciliation"
+            echo ""
+            echo "- state: $state"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$state" != "stale" ]; then
+            echo "no deploy dispatch needed"
+            exit 0
+          fi
           # Two attempts: a transient dispatch failure must not leave a
-          # committed snapshot undeployed. If both attempts fail the
-          # step fails and the Dead-Man's Switch counts the run; the
-          # next run's reconciliation step dispatches the deploy then.
+          # committed state undeployed. If both attempts fail the step
+          # fails and the Dead-Man's Switch counts the run; the next
+          # successful run reconciles again from the same comparison.
           for attempt in 1 2; do
             if gh workflow run deploy_pages.yml --ref main; then
+              echo "dispatched deploy_pages so the site matches the committed state"
               exit 0
             fi
             echo "deploy dispatch attempt $attempt failed"
