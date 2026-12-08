@@ -747,6 +747,27 @@ def sync_sources(
     openrouter_specs, litellm_specs, skipped = _parse_feeds(
         openrouter_payload, litellm_payload
     )
+    if previous is not None:
+        # A feed that parses to zero records while its source supplied
+        # models to the baseline is a source outage or a broken payload,
+        # never a legitimate catalog state: both production feeds carry
+        # hundreds to thousands of records. Fail closed instead of
+        # publishing a catalog silently missing that source's models. A
+        # source absent from the baseline (a first run, or a single-feed
+        # library call) is not guarded: there is nothing of that source
+        # to lose. The per-source supply signal in the quarantine covers
+        # partial losses.
+        previous_sources = {spec.source for spec in previous.models}
+        if not openrouter_specs and "openrouter" in previous_sources:
+            raise SyncError(
+                "openrouter feed produced no model records; refusing to "
+                "sync against an established baseline without a source"
+            )
+        if not litellm_specs and "litellm" in previous_sources:
+            raise SyncError(
+                "litellm feed produced no model records; refusing to "
+                "sync against an established baseline without a source"
+            )
     merged = merge_sources(openrouter_specs, litellm_specs)
     if not merged:
         raise SyncError("merged feed is empty; refusing to build a snapshot")
