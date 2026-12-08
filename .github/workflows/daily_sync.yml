@@ -29,6 +29,9 @@ env:
   PREVIOUS_PATH: data/previous_snapshot.json
   LATEST_PATH: data/latest_snapshot.json
   CANDIDATE_PATH: data/latest_snapshot.candidate.json
+  # At the repository root, not under data/, so committing the record
+  # does not by itself trigger a Pages redeploy of unchanged site data.
+  SYNC_STATUS_PATH: sync_status.json
   MAX_FEED_BYTES: "16000000"
   FEED_TIMEOUT_S: "30.0"
   ALERT_THRESHOLD: "3"
@@ -136,10 +139,40 @@ jobs:
               print(f"sync failed: {type(exc).__name__}: {exc}", file=sys.stderr)
               raise SystemExit(1)
 
-          # Change detection compares tracked model content only (the diff
-          # ignores snapshot id and run timestamps), so a day with identical
-          # pricing data produces changed=false and no commit churn.
-          changed = previous is None or not result.diff.is_empty
+          # Change detection: result.changed is true when the accepted
+          # prices moved OR the quarantine/acceptance state changed, so a
+          # run whose only effect is holding a model back, releasing it,
+          # or accepting an anomaly is still published. A day with truly
+          # identical data and identical quarantine state produces
+          # changed=false and no snapshot churn.
+          changed = result.changed
+
+          # Freshness record: written on every successful run, so "ran
+          # and found no change" is distinguishable from "never ran" in
+          # the published outputs. The record is date-grained, so a
+          # repeat run on the same day with the same outcome leaves the
+          # file byte-identical and creates no extra commit.
+          status_path = Path(os.environ["SYNC_STATUS_PATH"])
+          outcome = sources.sync_outcome(previous, result)
+          if outcome == "unchanged":
+              # No rotation happens, so the previous snapshot stays live.
+              live_snapshot_id = previous.snapshot_id
+          else:
+              live_snapshot_id = result.snapshot.snapshot_id
+          status_record = sources.build_sync_status(
+              as_of_date=result.snapshot.as_of_date,
+              live_snapshot_id=live_snapshot_id,
+              outcome=outcome,
+              quarantine=result.snapshot.quarantine,
+          )
+          status_text = json.dumps(status_record, indent=2, sort_keys=True) + "\n"
+          status_changed = not (
+              status_path.exists()
+              and status_path.read_text(encoding="utf-8") == status_text
+          )
+          if status_changed:
+              status_path.write_text(status_text, encoding="utf-8")
+
           held_slugs = sorted(
               {entry.canonical_slug for entry in result.quarantine if entry.status == "quarantined"}
           )
@@ -150,11 +183,14 @@ jobs:
                   f"- snapshot: `{result.snapshot.snapshot_id}` (as of {result.snapshot.as_of_date})",
                   f"- models: {len(result.snapshot.models)}",
                   f"- quarantine allowed: {result.decision.allowed}",
+                  f"- outcome: {status_record['outcome']}",
                   f"- override models: {sorted(override_models) or 'none'}",
+                  f"- override reason: {override_reason or 'none'}",
                   f"- models held back as stale: {held_slugs or 'none'}",
                   f"- skipped records: {len(result.skipped)}",
                   f"- changes: {len(result.diff.price_changes) + len(result.diff.structural_changes)}",
                   f"- changed against current snapshot: {changed}",
+                  f"- sync status record changed: {status_changed}",
               ]
               + [
                   f"- {entry.status}: {entry.canonical_slug} {entry.field} "
@@ -162,9 +198,18 @@ jobs:
                   f"(change_ratio {entry.change_ratio}, source {entry.source}): {entry.reason}"
                   for entry in result.quarantine
               ]
+              + [
+                  f"- accepted ({entry.status}): {entry.canonical_slug} {entry.field} "
+                  f"{entry.previous_value} -> {entry.candidate_value} "
+                  f"(change_ratio {entry.change_ratio}, source {entry.source}): {entry.reason}"
+                  + (f" [override reason: {entry.override_reason}]" if entry.override_reason else "")
+                  for entry in result.snapshot.acceptance
+              ]
           )
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
               handle.write(f"changed={'true' if changed else 'false'}\n")
+              handle.write(f"status_changed={'true' if status_changed else 'false'}\n")
+              handle.write(f"outcome={status_record['outcome']}\n")
           print(f"snapshot {result.snapshot.snapshot_id}: {len(result.snapshot.models)} models")
           PY
 
@@ -173,28 +218,39 @@ jobs:
         run: python -m llmcostledger.cli verify --snapshot data/latest_snapshot.candidate.json
 
       - name: Rotate the snapshot files
-        if: steps.sync.outputs.changed == 'true'
+        if: steps.sync.outputs.changed == 'true' || steps.sync.outputs.status_changed == 'true'
+        env:
+          SNAPSHOT_CHANGED: ${{ steps.sync.outputs.changed }}
         run: |
           set -euo pipefail
-          if [ -f data/latest_snapshot.json ]; then
-            cp data/latest_snapshot.json data/previous_snapshot.json
+          # Snapshot files rotate only when the snapshot itself changed.
+          # A run that only refreshed the sync status record leaves the
+          # published snapshot (and its id) untouched.
+          if [ "$SNAPSHOT_CHANGED" = "true" ]; then
+            if [ -f data/latest_snapshot.json ]; then
+              cp data/latest_snapshot.json data/previous_snapshot.json
+            fi
+            cp data/latest_snapshot.candidate.json data/latest_snapshot.json
           fi
-          cp data/latest_snapshot.candidate.json data/latest_snapshot.json
           rm -f data/latest_snapshot.candidate.json
           ls -l data
 
       - name: Commit the accepted snapshot
         id: commit
-        if: steps.sync.outputs.changed == 'true'
+        if: steps.sync.outputs.changed == 'true' || steps.sync.outputs.status_changed == 'true'
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           # Stage only the canonical tracked snapshot files, never the
-          # temporary candidate file.
+          # temporary candidate file. The sync status record rides along
+          # so a successful no-change run still leaves a visible trace.
           git add data/latest_snapshot.json
           if [ -f data/previous_snapshot.json ]; then
             git add data/previous_snapshot.json
+          fi
+          if [ -f sync_status.json ]; then
+            git add sync_status.json
           fi
           if git diff --cached --quiet; then
             echo "no snapshot change to commit"
@@ -206,7 +262,7 @@ jobs:
           echo "committed=true" >> "$GITHUB_OUTPUT"
 
       - name: Dispatch the Pages deploy
-        if: steps.commit.outputs.committed == 'true'
+        if: steps.commit.outputs.committed == 'true' && steps.sync.outputs.changed == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh workflow run deploy_pages.yml --ref main
