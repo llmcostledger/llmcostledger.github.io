@@ -40,6 +40,8 @@ class DailySnapshot:
     as_of_date: str
     snapshot_id: str
     models: tuple[ModelSpec, ...]
+    quarantine: tuple[QuarantineEntry, ...] = field(default_factory=tuple)
+    acceptance: tuple[QuarantineEntry, ...] = field(default_factory=tuple)
 
 
 @dataclass(frozen=True)
@@ -51,6 +53,36 @@ class QuarantineReport:
     observed: float
     threshold: float
     snapshot_id: str
+
+
+@dataclass(frozen=True)
+class QuarantineEntry:
+    """One model price anomaly decided by a sync run, with provenance.
+
+    The entry records the candidate value, the field it belongs to, the
+    source that reported it, and why the run decided as it did. ``status``
+    is "quarantined" for a price still held back (the accepted snapshot
+    keeps the model's last accepted record), "corroborated" for an anomaly
+    a second source confirmed during the same run (the candidate value was
+    accepted), or "overridden" for an anomaly a named manual override
+    accepted. Quarantined entries persist inside a snapshot under its
+    ``quarantine`` key; corroborated and overridden entries persist under
+    its ``acceptance`` key, so an acceptance stays auditable after the run
+    that made it. ``override_reason`` carries the operator's stated reason
+    for an overridden entry and is None otherwise.
+    """
+
+    canonical_slug: str
+    field: str
+    previous_value: float | None
+    candidate_value: float | None
+    change_ratio: float | None
+    source: str
+    reason: str
+    status: str
+    first_snapshot_id: str
+    last_snapshot_id: str
+    override_reason: str | None = None
 
 
 @dataclass(frozen=True)

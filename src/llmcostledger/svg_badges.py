@@ -157,9 +157,21 @@ def format_price(price: float | None) -> str:
     return f"${price:.2f}"
 
 
-def render_price_badge(spec: ModelSpec) -> str:
-    """Input price per million tokens with a band color."""
+def render_price_badge(spec: ModelSpec, *, price_status: str = "accepted") -> str:
+    """Input price per million tokens with a band color.
+
+    A stale_quarantined price is the last accepted value, not a current
+    feed price. The badge says so and drops the band color, because a
+    badge is normally embedded (a README, another site) where the model
+    page's stale note is not visible.
+    """
     price = spec.input_cost_per_million_usd
+    if price_status == "stale_quarantined":
+        return render_badge(
+            "price / 1M",
+            format_price(price) + " in (stale)",
+            color=UNKNOWN_COLOR,
+        )
     return render_badge(
         "price / 1M",
         format_price(price) + " in",

@@ -151,6 +151,20 @@ def diff_snapshots(
                     )
                 )
                 continue
+            if float(old_value) == 0.0:
+                # A price leaving a free-tier baseline of zero also has no
+                # relative change; record it with a None ratio rather than
+                # dividing by zero.
+                price_changes.append(
+                    PriceChange(
+                        canonical_slug=slug,
+                        field=field,
+                        old_value=0.0,
+                        new_value=float(new_value),
+                        change_ratio=None,
+                    )
+                )
+                continue
             ratio = _relative_change(float(old_value), float(new_value))
             price_changes.append(
                 PriceChange(
@@ -238,7 +252,11 @@ def render_changelog(diff: LedgerDiff) -> str:
         return "\n".join(lines) + "\n"
     for change in diff.price_changes:
         if change.change_ratio is None:
-            label = "price_set" if change.old_value is None else "price_removed"
+            label = (
+                "price_set"
+                if change.old_value is None or change.old_value == 0
+                else "price_removed"
+            )
         else:
             label = "price_drop" if change.change_ratio < 0 else "price_hike"
         lines.append(

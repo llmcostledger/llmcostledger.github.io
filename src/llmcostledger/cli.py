@@ -1,8 +1,9 @@
 """Command-line interface for llmcostledger.
 
-Subcommands: calc, vram, breakeven, list, diff, build-site and verify. Every
-command loads either the bundled seed snapshot or an explicit snapshot file,
-so the CLI works offline right after installation.
+Subcommands: calc, vram, breakeven, list, diff, build-site, verify and
+deploy-check. Every command except deploy-check loads either the bundled
+seed snapshot or an explicit snapshot file, so the CLI works offline right
+after installation; deploy-check reads the deployed site's latest.json.
 """
 
 from __future__ import annotations
@@ -62,6 +63,20 @@ def _fmt_optional(value: float | None) -> str:
     return "n/a" if value is None else str(value)
 
 
+def _status_line(status: str) -> str:
+    """One-line explanation of a price status for text CLI output."""
+    if status == "stale_quarantined":
+        return (
+            "stale_quarantined (held back at the last accepted price; "
+            "the candidate value is in the snapshot quarantine ledger)"
+        )
+    if status == "overridden":
+        return "overridden (accepted by a named manual override; see the acceptance ledger)"
+    if status == "corroborated":
+        return "corroborated (the change was confirmed by a second source)"
+    return status
+
+
 def _cmd_calc(args: argparse.Namespace) -> int:
     snapshot = _load_snapshot(args.snapshot)
     spec = _resolve_spec(snapshot, args.model)
@@ -72,12 +87,14 @@ def _cmd_calc(args: argparse.Namespace) -> int:
         cache_hit_rate=args.cache_hit_rate,
         retry_rate=args.retry_rate,
         input_token_share=args.input_share,
+        snapshot=snapshot,
     )
     if args.json:
         _emit_json(report)
         return 0
     effective = report["effective"]
     print(f"model: {report['model']} ({report['display_name']})")
+    print(f"price status: {_status_line(report['price_status'])}")
     print(
         "request: "
         f"{args.input_tokens} input + {args.output_tokens} output tokens, "
@@ -204,11 +221,13 @@ def _cmd_breakeven(args: argparse.Namespace) -> int:
         gpu_hours_per_day=args.hours_per_day,
         quantization=args.quant,
         context_tokens=args.context,
+        snapshot=snapshot,
     )
     if args.json:
         _emit_json(report)
         return 0
     print(f"model: {report['model']}")
+    print(f"price status: {_status_line(report['price_status'])}")
     print(
         f"gpu: {report['gpu']['name']} at "
         f"{_money(report['gpu']['hourly_usd'])}/h, "
@@ -280,6 +299,9 @@ def _cmd_list(args: argparse.Namespace) -> int:
                             spec.cache_read_cost_per_million_usd
                         ),
                         "max_input_tokens": spec.max_input_tokens,
+                        "price_status": sdk.price_status(
+                            snapshot, spec.canonical_slug
+                        ),
                     }
                     for spec in sorted(
                         snapshot.models, key=lambda item: item.canonical_slug
@@ -295,6 +317,13 @@ def _cmd_list(args: argparse.Namespace) -> int:
             rows,
         )
     )
+    flagged: dict[str, list[str]] = {}
+    for spec in sorted(snapshot.models, key=lambda item: item.canonical_slug):
+        status = sdk.price_status(snapshot, spec.canonical_slug)
+        if status != "accepted":
+            flagged.setdefault(status, []).append(spec.canonical_slug)
+    for status in sorted(flagged):
+        print(f"price status {status}: {', '.join(flagged[status])}")
     return 0
 
 
@@ -313,9 +342,53 @@ def _cmd_build_site(args: argparse.Namespace) -> int:
     current = _load_snapshot(args.snapshot)
     previous = sdk.load_snapshot_file(args.previous) if args.previous else None
     diff = diff_engine.diff_snapshots(previous, current) if previous else None
-    written = site_builder.build_site(current, sdk.default_site_config(), args.output, diff=diff)
+    sync_status = None
+    if args.sync_status:
+        sync_status = _load_sync_status(args.sync_status)
+    written = site_builder.build_site(
+        current, sdk.default_site_config(), args.output, diff=diff, sync_status=sync_status
+    )
     print(f"wrote {len(written)} files to {args.output}")
     print(f"open {Path(args.output) / 'index.html'}")
+    return 0
+
+
+def _load_sync_status(path: str) -> dict[str, Any]:
+    """Load and minimally validate a sync status record for build-site."""
+    try:
+        payload = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise SdkError(f"cannot read sync status record at {path}: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise SdkError(f"sync status record at {path} must be a JSON object")
+    for key in ("last_success_date", "live_snapshot_id", "outcome"):
+        if not isinstance(payload.get(key), str) or not payload[key]:
+            raise SdkError(f"sync status record at {path} has no usable {key!r}")
+    return payload
+
+
+def _cmd_deploy_check(args: argparse.Namespace) -> int:
+    """Compare the committed snapshot with the one the live site serves.
+
+    Exit code 0 means the comparison ran (whatever its outcome); the
+    outcome is the JSON/text result. A caller that wants to reconcile
+    dispatches a deploy exactly when the state is "stale".
+    """
+    snapshot = _load_snapshot(args.snapshot)
+    deployed = sdk.fetch_deployed_snapshot_id(args.url)
+    state = sdk.deploy_reconciliation(snapshot.snapshot_id, deployed)
+    payload = {
+        "committed_snapshot_id": snapshot.snapshot_id,
+        "deployed_snapshot_id": deployed,
+        "state": state,
+        "url": args.url,
+    }
+    if args.json:
+        _emit_json(payload)
+    else:
+        print(f"committed snapshot: {snapshot.snapshot_id}")
+        print(f"deployed snapshot: {deployed or 'unknown'}")
+        print(f"state: {state}")
     return 0
 
 
@@ -424,8 +497,18 @@ def build_parser() -> argparse.ArgumentParser:
     build = subparsers.add_parser("build-site", help="render the static site")
     build.add_argument("--snapshot", help="snapshot JSON file (default: bundled seed)")
     build.add_argument("--previous", help="older snapshot for the changelog page")
+    build.add_argument("--sync-status", help="sync status record JSON to publish with the site")
     build.add_argument("--output", default="site", help="output directory")
     build.set_defaults(handler=_cmd_build_site)
+
+    deploy_check = subparsers.add_parser(
+        "deploy-check", help="compare the committed snapshot with the deployed site"
+    )
+    deploy_check.add_argument("--snapshot", help="snapshot JSON file (default: bundled seed)")
+    deploy_check.add_argument("--url", default=sdk.DEFAULT_LATEST_URL,
+                              help="latest.json URL of the deployed site")
+    deploy_check.add_argument("--json", action="store_true")
+    deploy_check.set_defaults(handler=_cmd_deploy_check)
 
     verify_cmd = subparsers.add_parser("verify", help="check a snapshot and print its digest")
     verify_cmd.add_argument("--snapshot", help="snapshot JSON file (default: bundled seed)")

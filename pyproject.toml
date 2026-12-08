@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "llmcostledger"
-version = "0.1.0"
+version = "0.2.0"
 description = "LLM cost ledger: deterministic pricing, VRAM and self-host break-even engine with version-tolerant schema normalization"
 readme = "README.md"
 license = { text = "MIT" }

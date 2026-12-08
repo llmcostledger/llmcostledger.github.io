@@ -5,10 +5,14 @@ on:
     - cron: "17 6 * * *"
   workflow_dispatch:
     inputs:
-      force_override:
-        description: "Accept the snapshot even when the anomaly quarantine trips"
-        type: boolean
-        default: false
+      override_models:
+        description: "Comma-separated canonical slugs whose quarantined price changes this run may accept (requires override_reason; never bypasses a systemic trip)"
+        type: string
+        default: ""
+      override_reason:
+        description: "Why the named models may be accepted despite the quarantine (kept in the run summary)"
+        type: string
+        default: ""
 
 permissions:
   contents: write
@@ -25,6 +29,9 @@ env:
   PREVIOUS_PATH: data/previous_snapshot.json
   LATEST_PATH: data/latest_snapshot.json
   CANDIDATE_PATH: data/latest_snapshot.candidate.json
+  # At the repository root, not under data/, so committing the record
+  # does not by itself trigger a Pages redeploy of unchanged site data.
+  SYNC_STATUS_PATH: sync_status.json
   MAX_FEED_BYTES: "16000000"
   FEED_TIMEOUT_S: "30.0"
   ALERT_THRESHOLD: "3"
@@ -37,10 +44,10 @@ jobs:
     if: github.ref == 'refs/heads/main'
     steps:
       - name: Check out the repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Install Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: "3.11"
           cache: pip
@@ -48,6 +55,27 @@ jobs:
 
       - name: Install the package
         run: python -m pip install --no-deps .
+
+      - name: Reconcile the deployed site
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # A snapshot commit whose deploy dispatch failed leaves the
+          # site serving the previous snapshot while the repository
+          # holds the new one, and nothing else notices: a later run
+          # with unchanged data never dispatches a deploy. Compare the
+          # committed snapshot with the one the site actually serves and
+          # dispatch the deploy when they differ. The probe never fails
+          # this step and never dispatches on a guess: an unreadable
+          # site reports "unknown", which is not a dispatch reason.
+          state=$(python -m llmcostledger.cli deploy-check --snapshot data/latest_snapshot.json --json | python -c "import json, sys; print(json.load(sys.stdin)['state'])" || true)
+          state=${state:-unknown}
+          echo "deploy reconciliation state: $state"
+          if [ "$state" = "stale" ]; then
+            gh workflow run deploy_pages.yml --ref main
+            echo "dispatched deploy_pages so the site matches the committed snapshot"
+          fi
 
       - name: Resolve the run clock
         id: clock
@@ -59,7 +87,8 @@ jobs:
       - name: Run the dual-source sync
         id: sync
         env:
-          FORCE_OVERRIDE: ${{ inputs.force_override == true }}
+          OVERRIDE_MODELS: ${{ inputs.override_models }}
+          OVERRIDE_REASON: ${{ inputs.override_reason }}
           AS_OF_DATE: ${{ steps.clock.outputs.as_of_date }}
           SNAPSHOT_ID: ${{ steps.clock.outputs.snapshot_id }}
         run: |
@@ -68,11 +97,12 @@ jobs:
           import json
           import os
           import sys
+          import time
           import urllib.error
           from pathlib import Path
 
           from llmcostledger import sdk, sources
-          from llmcostledger.errors import CostLedgerError, QuarantineTrippedError
+          from llmcostledger.errors import BoundedIOError, CostLedgerError, QuarantineTrippedError
           from llmcostledger.io_guard import fetch_bounded_bytes
 
           max_bytes = int(os.environ["MAX_FEED_BYTES"])
@@ -80,19 +110,33 @@ jobs:
           headers = {"User-Agent": "llmcostledger-daily-sync"}
           latest_path = Path(os.environ["LATEST_PATH"])
           candidate_path = Path(os.environ["CANDIDATE_PATH"])
-          force = os.environ.get("FORCE_OVERRIDE", "").strip().lower() == "true"
+          override_models = {
+              slug.strip()
+              for slug in os.environ.get("OVERRIDE_MODELS", "").split(",")
+              if slug.strip()
+          }
+          override_reason = os.environ.get("OVERRIDE_REASON", "").strip() or None
 
           def record(lines):
               with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as handle:
                   handle.write("\n".join(lines) + "\n")
 
+          def fetch_feed(url):
+              # One bounded retry for a transient feed failure. A second
+              # failure ends the run and is counted by the Dead-Man's Switch.
+              last_exc = None
+              for attempt in range(2):
+                  try:
+                      return fetch_bounded_bytes(url, max_bytes, timeout_s, headers)
+                  except (BoundedIOError, urllib.error.HTTPError) as exc:
+                      last_exc = exc
+                      if attempt == 0:
+                          time.sleep(5)
+              raise last_exc
+
           try:
-              openrouter_payload = json.loads(
-                  fetch_bounded_bytes(os.environ["OPENROUTER_FEED"], max_bytes, timeout_s, headers)
-              )
-              litellm_payload = json.loads(
-                  fetch_bounded_bytes(os.environ["LITELLM_FEED"], max_bytes, timeout_s, headers)
-              )
+              openrouter_payload = json.loads(fetch_feed(os.environ["OPENROUTER_FEED"]))
+              litellm_payload = json.loads(fetch_feed(os.environ["LITELLM_FEED"]))
               # The baseline is the CURRENT active snapshot: quarantine and
               # the diff compare the candidate against what is live now, not
               # against the lagging previous snapshot kept for the site.
@@ -104,10 +148,11 @@ jobs:
                   as_of_date=os.environ["AS_OF_DATE"],
                   snapshot_id=os.environ["SNAPSHOT_ID"],
                   output_path=candidate_path,
-                  force_override=force,
+                  override_models=override_models,
+                  override_reason=override_reason,
               )
           except QuarantineTrippedError as exc:
-              record(["### Daily sync blocked by the quarantine", "", f"- {exc}", "", f"- force_override: {force}"])
+              record(["### Daily sync blocked by the quarantine", "", f"- {exc}", "", f"- override models: {sorted(override_models) or 'none'}"])
               print(f"quarantine blocked the sync: {exc}", file=sys.stderr)
               raise SystemExit(1)
           except (CostLedgerError, urllib.error.HTTPError, json.JSONDecodeError) as exc:
@@ -115,10 +160,43 @@ jobs:
               print(f"sync failed: {type(exc).__name__}: {exc}", file=sys.stderr)
               raise SystemExit(1)
 
-          # Change detection compares tracked model content only (the diff
-          # ignores snapshot id and run timestamps), so a day with identical
-          # pricing data produces changed=false and no commit churn.
-          changed = previous is None or not result.diff.is_empty
+          # Change detection: result.changed is true when the accepted
+          # prices moved OR the quarantine/acceptance state changed, so a
+          # run whose only effect is holding a model back, releasing it,
+          # or accepting an anomaly is still published. A day with truly
+          # identical data and identical quarantine state produces
+          # changed=false and no snapshot churn.
+          changed = result.changed
+
+          # Freshness record: written on every successful run, so "ran
+          # and found no change" is distinguishable from "never ran" in
+          # the published outputs. The record is date-grained, so a
+          # repeat run on the same day with the same outcome leaves the
+          # file byte-identical and creates no extra commit.
+          status_path = Path(os.environ["SYNC_STATUS_PATH"])
+          outcome = sources.sync_outcome(previous, result)
+          if outcome == "unchanged":
+              # No rotation happens, so the previous snapshot stays live.
+              live_snapshot_id = previous.snapshot_id
+          else:
+              live_snapshot_id = result.snapshot.snapshot_id
+          status_record = sources.build_sync_status(
+              as_of_date=result.snapshot.as_of_date,
+              live_snapshot_id=live_snapshot_id,
+              outcome=outcome,
+              quarantine=result.snapshot.quarantine,
+          )
+          status_text = json.dumps(status_record, indent=2, sort_keys=True) + "\n"
+          status_changed = not (
+              status_path.exists()
+              and status_path.read_text(encoding="utf-8") == status_text
+          )
+          if status_changed:
+              status_path.write_text(status_text, encoding="utf-8")
+
+          held_slugs = sorted(
+              {entry.canonical_slug for entry in result.quarantine if entry.status == "quarantined"}
+          )
           record(
               [
                   "### Daily sync result",
@@ -126,14 +204,33 @@ jobs:
                   f"- snapshot: `{result.snapshot.snapshot_id}` (as of {result.snapshot.as_of_date})",
                   f"- models: {len(result.snapshot.models)}",
                   f"- quarantine allowed: {result.decision.allowed}",
-                  f"- force_override: {force}",
+                  f"- outcome: {status_record['outcome']}",
+                  f"- override models: {sorted(override_models) or 'none'}",
+                  f"- override reason: {override_reason or 'none'}",
+                  f"- models held back as stale: {held_slugs or 'none'}",
                   f"- skipped records: {len(result.skipped)}",
                   f"- changes: {len(result.diff.price_changes) + len(result.diff.structural_changes)}",
                   f"- changed against current snapshot: {changed}",
+                  f"- sync status record changed: {status_changed}",
+              ]
+              + [
+                  f"- {entry.status}: {entry.canonical_slug} {entry.field} "
+                  f"{entry.previous_value} -> {entry.candidate_value} "
+                  f"(change_ratio {entry.change_ratio}, source {entry.source}): {entry.reason}"
+                  for entry in result.quarantine
+              ]
+              + [
+                  f"- accepted ({entry.status}): {entry.canonical_slug} {entry.field} "
+                  f"{entry.previous_value} -> {entry.candidate_value} "
+                  f"(change_ratio {entry.change_ratio}, source {entry.source}): {entry.reason}"
+                  + (f" [override reason: {entry.override_reason}]" if entry.override_reason else "")
+                  for entry in result.snapshot.acceptance
               ]
           )
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
               handle.write(f"changed={'true' if changed else 'false'}\n")
+              handle.write(f"status_changed={'true' if status_changed else 'false'}\n")
+              handle.write(f"outcome={status_record['outcome']}\n")
           print(f"snapshot {result.snapshot.snapshot_id}: {len(result.snapshot.models)} models")
           PY
 
@@ -142,28 +239,39 @@ jobs:
         run: python -m llmcostledger.cli verify --snapshot data/latest_snapshot.candidate.json
 
       - name: Rotate the snapshot files
-        if: steps.sync.outputs.changed == 'true'
+        if: steps.sync.outputs.changed == 'true' || steps.sync.outputs.status_changed == 'true'
+        env:
+          SNAPSHOT_CHANGED: ${{ steps.sync.outputs.changed }}
         run: |
           set -euo pipefail
-          if [ -f data/latest_snapshot.json ]; then
-            cp data/latest_snapshot.json data/previous_snapshot.json
+          # Snapshot files rotate only when the snapshot itself changed.
+          # A run that only refreshed the sync status record leaves the
+          # published snapshot (and its id) untouched.
+          if [ "$SNAPSHOT_CHANGED" = "true" ]; then
+            if [ -f data/latest_snapshot.json ]; then
+              cp data/latest_snapshot.json data/previous_snapshot.json
+            fi
+            cp data/latest_snapshot.candidate.json data/latest_snapshot.json
           fi
-          cp data/latest_snapshot.candidate.json data/latest_snapshot.json
           rm -f data/latest_snapshot.candidate.json
           ls -l data
 
       - name: Commit the accepted snapshot
         id: commit
-        if: steps.sync.outputs.changed == 'true'
+        if: steps.sync.outputs.changed == 'true' || steps.sync.outputs.status_changed == 'true'
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           # Stage only the canonical tracked snapshot files, never the
-          # temporary candidate file.
+          # temporary candidate file. The sync status record rides along
+          # so a successful no-change run still leaves a visible trace.
           git add data/latest_snapshot.json
           if [ -f data/previous_snapshot.json ]; then
             git add data/previous_snapshot.json
+          fi
+          if [ -f sync_status.json ]; then
+            git add sync_status.json
           fi
           if git diff --cached --quiet; then
             echo "no snapshot change to commit"
@@ -175,10 +283,24 @@ jobs:
           echo "committed=true" >> "$GITHUB_OUTPUT"
 
       - name: Dispatch the Pages deploy
-        if: steps.commit.outputs.committed == 'true'
+        if: steps.commit.outputs.committed == 'true' && steps.sync.outputs.changed == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh workflow run deploy_pages.yml --ref main
+        run: |
+          set -euo pipefail
+          # Two attempts: a transient dispatch failure must not leave a
+          # committed snapshot undeployed. If both attempts fail the
+          # step fails and the Dead-Man's Switch counts the run; the
+          # next run's reconciliation step dispatches the deploy then.
+          for attempt in 1 2; do
+            if gh workflow run deploy_pages.yml --ref main; then
+              exit 0
+            fi
+            echo "deploy dispatch attempt $attempt failed"
+            sleep 10
+          done
+          echo "deploy dispatch failed after 2 attempts" >&2
+          exit 1
 
       - name: Dead-Man's Switch
         if: always()
@@ -277,8 +399,9 @@ jobs:
                   f"The `daily-sync` workflow has failed {streak} consecutive runs.\n\n"
                   f"- latest run: {os.environ['RUN_URL']}\n"
                   f"- threshold: {THRESHOLD}\n\n"
-                  "Investigate the run log, then re-run with `force_override` only when the "
-                  "price change is real. This issue closes automatically after a passing run.\n"
+                  "Investigate the run log, then re-run with `override_models` naming the "
+                  "affected models only when the price change is real. This issue closes "
+                  "automatically after a passing run.\n"
               )
               if open_issues:
                   api("POST", f"/repos/{REPO}/issues/{open_issues[0]['number']}/comments", {"body": body})

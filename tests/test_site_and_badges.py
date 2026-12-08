@@ -337,6 +337,8 @@ def test_latest_api_is_deterministic_and_complete() -> None:
         "snapshot_id": "2026-12-03-0f3a2b1c",
         "as_of_date": "2026-12-03",
         "model_count": 3,
+        "quarantined_model_count": 0,
+        "quarantined_models": [],
     }
     assert [model["canonical_slug"] for model in payload["models"]] == [
         "local/unpriced",

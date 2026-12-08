@@ -267,9 +267,11 @@ def normalize_litellm_entry(identifier: str, entry: dict[str, Any]) -> ModelSpec
     legacy_max = entry.get("max_tokens")
     if max_input is None and legacy_max is not None:
         # Legacy schema: one context window, use it as the input bound.
+        # It never fills max_output_tokens: an output window guessed
+        # from the input window would be a fabricated number. (An
+        # earlier fallback for that was unreachable — once the legacy
+        # value lands in max_input, its own guard can no longer hold.)
         max_input = legacy_max
-    if max_output is None and legacy_max is not None and max_input is None:
-        max_output = legacy_max
     input_value = (
         _require_nonnegative_int(max_input, "max_input_tokens") if max_input is not None else None
     )

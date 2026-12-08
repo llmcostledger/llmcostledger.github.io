@@ -28,11 +28,12 @@ from .models import (
     ModelSpec,
     OpenWeightProfile,
     PriceChange,
+    QuarantineEntry,
     QuarantineReport,
     VramEstimate,
 )
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "AnchorSanityError",
@@ -52,6 +53,7 @@ __all__ = [
     "PriceChange",
     "PricingError",
     "QuarantineConfigError",
+    "QuarantineEntry",
     "QuarantineReport",
     "QuarantineTrippedError",
     "SchemaValidationError",

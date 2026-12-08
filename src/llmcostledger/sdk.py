@@ -239,6 +239,83 @@ def load_seed_snapshot() -> DailySnapshot:
     return _snapshot_from_payload(payload, "bundled seed snapshot")
 
 
+_LATEST_FIELD_FOR_PRICE = {
+    "input_cost_per_million_usd": "input_per_million_usd",
+    "output_cost_per_million_usd": "output_per_million_usd",
+    "cache_read_cost_per_million_usd": "cache_read_per_million_usd",
+}
+
+
+def _synthesized_ledger(
+    envelope: Mapping[str, Any],
+    records: list,
+    label: str,
+) -> list[dict[str, Any]]:
+    """Rebuild ledger entries from per-record stale marks.
+
+    Current site builds publish the full quarantine ledger in the envelope
+    and this fallback never runs for them. It exists for payloads that mark
+    prices stale without publishing the ledger: the held fields are known
+    from the record, the held (published) price is the previous value, and
+    everything the payload does not carry (the candidate value, the exact
+    reason) is recorded as absent rather than invented. A payload that
+    marks a price stale without even naming the held fields is rejected:
+    silently dropping the stale status would present a held-back price as
+    current, which is the failure this fallback exists to prevent.
+    """
+    marked: dict[str, Mapping[str, Any]] = {}
+    for record in records:
+        if not isinstance(record, Mapping):
+            continue
+        if record.get("price_status") == "stale_quarantined":
+            slug = record.get("canonical_slug")
+            if isinstance(slug, str):
+                marked[slug] = record
+    for slug in envelope.get("quarantined_models") or []:
+        if isinstance(slug, str) and slug not in marked:
+            marked[slug] = {}
+    if not marked:
+        return []
+    snapshot_id = envelope.get("snapshot_id")
+    entries: list[dict[str, Any]] = []
+    for slug in sorted(marked):
+        record = marked[slug]
+        held_fields = record.get("held_fields")
+        if not isinstance(held_fields, list) or not held_fields:
+            raise SdkError(
+                f"{label} marks {slug!r} as stale_quarantined but publishes "
+                "neither the quarantine ledger nor the held fields; "
+                "refusing to drop the stale status"
+            )
+        pricing_obj = record.get("pricing")
+        if not isinstance(pricing_obj, Mapping):
+            raise SdkError(f"{label} model record {slug!r} needs a 'pricing' object")
+        for field_name in held_fields:
+            latest_key = _LATEST_FIELD_FOR_PRICE.get(field_name)
+            if latest_key is None:
+                raise SdkError(
+                    f"{label} names unknown held field {field_name!r} for {slug!r}"
+                )
+            entries.append(
+                {
+                    "canonical_slug": slug,
+                    "field": field_name,
+                    "previous_value": pricing_obj.get(latest_key),
+                    "candidate_value": None,
+                    "change_ratio": None,
+                    "source": record.get("source"),
+                    "reason": (
+                        "price held back by the daily sync quarantine; the "
+                        "candidate value is not published in this payload"
+                    ),
+                    "status": "quarantined",
+                    "first_snapshot_id": snapshot_id,
+                    "last_snapshot_id": snapshot_id,
+                }
+            )
+    return entries
+
+
 def _snapshot_from_payload(payload: object, label: str) -> DailySnapshot:
     """Accept the published envelope or a flat snapshot object."""
     if not isinstance(payload, Mapping):
@@ -250,11 +327,23 @@ def _snapshot_from_payload(payload: object, label: str) -> DailySnapshot:
             raise SdkError(f"{label} has a non-object 'snapshot' field")
         if not isinstance(records, list):
             raise SdkError(f"{label} has no 'models' list")
-        payload = {
+        rebuilt: dict[str, Any] = {
             "as_of_date": envelope.get("as_of_date"),
             "snapshot_id": envelope.get("snapshot_id"),
             "models": [_latest_record_to_entry(record, label) for record in records],
         }
+        # The published envelope carries the snapshot's quarantine ledger
+        # and acceptance record in its snapshot block; without this pass
+        # through, a consumer would see only the held-back numeric price
+        # and none of its stale status.
+        for key in ("quarantine", "acceptance"):
+            if key in envelope:
+                rebuilt[key] = envelope[key]
+        if "quarantine" not in rebuilt:
+            synthesized = _synthesized_ledger(envelope, records, label)
+            if synthesized:
+                rebuilt["quarantine"] = synthesized
+        payload = rebuilt
     try:
         return sources.snapshot_from_dict(payload)
     except CostLedgerError as exc:
@@ -298,6 +387,31 @@ def find_model(snapshot: DailySnapshot, identifier: str) -> ModelSpec:
     raise SdkError(f"model {identifier!r} is not in snapshot {snapshot.snapshot_id}")
 
 
+def price_status(snapshot: DailySnapshot, identifier: str) -> str:
+    """The published status of one model's prices in a snapshot.
+
+    One of "stale_quarantined" (a price is held back at its last accepted
+    value), "overridden" (an anomaly was accepted by a named manual
+    override), "corroborated" (an anomaly was accepted because a second
+    source confirmed it) or "accepted" (the ordinary case: the price was
+    accepted from the feeds with no anomaly decision). Only a corroborated
+    price was independently confirmed by two sources; "accepted" makes no
+    such claim. The identifier resolves exactly like find_model.
+    """
+    spec = find_model(snapshot, identifier)
+    slug = spec.canonical_slug
+    if any(entry.canonical_slug == slug for entry in snapshot.quarantine):
+        return "stale_quarantined"
+    statuses = {
+        entry.status for entry in snapshot.acceptance if entry.canonical_slug == slug
+    }
+    if "overridden" in statuses:
+        return "overridden"
+    if "corroborated" in statuses:
+        return "corroborated"
+    return "accepted"
+
+
 def cost_report(
     spec: ModelSpec,
     *,
@@ -306,8 +420,14 @@ def cost_report(
     cache_hit_rate: float = 0.0,
     retry_rate: float = 0.0,
     input_token_share: float = 0.75,
+    snapshot: DailySnapshot | None = None,
 ) -> dict[str, Any]:
-    """Request cost, effective per-million rates and blended rate for one model."""
+    """Request cost, effective per-million rates and blended rate for one model.
+
+    When the snapshot the spec came from is passed, the payload also
+    carries the model's price_status, so a held-back (stale) price is
+    never presented as a plain current price.
+    """
     rate = pricing.effective_rate(
         spec, cache_hit_rate=cache_hit_rate, retry_rate=retry_rate
     )
@@ -324,7 +444,7 @@ def cost_report(
         retry_rate=retry_rate,
         input_token_share=input_token_share,
     )
-    return {
+    payload: dict[str, Any] = {
         "model": spec.canonical_slug,
         "display_name": spec.display_name,
         "request": {
@@ -341,6 +461,9 @@ def cost_report(
         "blended_per_million_usd": blended,
         "request_cost_usd": cost.total_usd,
     }
+    if snapshot is not None:
+        payload["price_status"] = price_status(snapshot, spec.canonical_slug)
+    return payload
 
 
 def vram_report(
@@ -407,13 +530,15 @@ def breakeven_report(
     gpu_hours_per_day: float = 24.0,
     quantization: str = "fp16",
     context_tokens: int = 8192,
+    snapshot: DailySnapshot | None = None,
 ) -> dict[str, Any]:
     """Daily API cost against GPU rental cost and the break-even volume.
 
     The GPU side follows the site calculator: a model with a bundled
     architecture profile rents the smallest whole GPU count that holds
     its VRAM footprint; a model without one is API-only and reports no
-    GPU cost.
+    GPU cost. When the snapshot the spec came from is passed, the payload
+    also carries the model's price_status.
     """
     profile = bundled_architecture(spec.canonical_slug)
     result = breakeven.break_even(
@@ -431,7 +556,7 @@ def breakeven_report(
             profile.parameter_count_billions if profile is not None else None
         ),
     )
-    return {
+    payload: dict[str, Any] = {
         "model": spec.canonical_slug,
         "gpu": {
             "name": offer.name,
@@ -463,6 +588,9 @@ def breakeven_report(
             else breakeven.is_self_host_cheaper(result)
         ),
     }
+    if snapshot is not None:
+        payload["price_status"] = price_status(snapshot, spec.canonical_slug)
+    return payload
 
 
 def snapshot_digest(snapshot: DailySnapshot) -> str:
@@ -571,6 +699,121 @@ def verify_snapshot(snapshot: DailySnapshot) -> VerificationReport:
         )
     )
 
+    slug_set = set(slugs)
+    quarantine_problems: list[str] = []
+    seen_entries: set[tuple[str, str]] = set()
+    for entry in snapshot.quarantine:
+        if entry.canonical_slug not in slug_set:
+            quarantine_problems.append(
+                f"{entry.canonical_slug} is not a model in the snapshot"
+            )
+        if entry.status != "quarantined":
+            quarantine_problems.append(
+                f"{entry.canonical_slug}.{entry.field} has status "
+                f"{entry.status!r}; a stored snapshot may only carry "
+                "quarantined entries"
+            )
+        key = (entry.canonical_slug, entry.field)
+        if key in seen_entries:
+            quarantine_problems.append(
+                f"{entry.canonical_slug}.{entry.field} is recorded twice"
+            )
+        seen_entries.add(key)
+    checks.append(
+        CheckResult(
+            "quarantine_consistent",
+            not quarantine_problems,
+            f"{len(snapshot.quarantine)} held-back price entries, all "
+            "pointing at models in the snapshot"
+            if not quarantine_problems
+            else "; ".join(quarantine_problems),
+        )
+    )
+
+    acceptance_problems: list[str] = []
+    seen_acceptance: set[tuple[str, str]] = set()
+    quarantine_keys = {
+        (entry.canonical_slug, entry.field) for entry in snapshot.quarantine
+    }
+    for entry in snapshot.acceptance:
+        if entry.canonical_slug not in slug_set:
+            acceptance_problems.append(
+                f"{entry.canonical_slug} is not a model in the snapshot"
+            )
+        if entry.status not in ("corroborated", "overridden"):
+            acceptance_problems.append(
+                f"{entry.canonical_slug}.{entry.field} has status "
+                f"{entry.status!r}; the acceptance record may only carry "
+                "corroborated or overridden entries"
+            )
+        if entry.status == "overridden" and not (
+            entry.override_reason and entry.override_reason.strip()
+        ):
+            acceptance_problems.append(
+                f"{entry.canonical_slug}.{entry.field} is overridden "
+                "without a recorded override reason"
+            )
+        key = (entry.canonical_slug, entry.field)
+        if key in seen_acceptance:
+            acceptance_problems.append(
+                f"{entry.canonical_slug}.{entry.field} is recorded twice"
+            )
+        seen_acceptance.add(key)
+        if key in quarantine_keys:
+            acceptance_problems.append(
+                f"{entry.canonical_slug}.{entry.field} is recorded as both "
+                "quarantined and accepted"
+            )
+    checks.append(
+        CheckResult(
+            "acceptance_consistent",
+            not acceptance_problems,
+            f"{len(snapshot.acceptance)} corroborated or overridden "
+            "entries, all pointing at models in the snapshot"
+            if not acceptance_problems
+            else "; ".join(acceptance_problems),
+        )
+    )
+
+    # The ledgers must agree with the values actually published: a held
+    # field is published at the entry's previous value, an accepted field
+    # at its candidate value. A ledger that names the right models with
+    # the wrong numbers would otherwise pass every check above while the
+    # published prices silently differ from the recorded decision.
+    spec_by_slug = {spec.canonical_slug: spec for spec in snapshot.models}
+    ledger_value_problems: list[str] = []
+    for entry in snapshot.quarantine:
+        spec = spec_by_slug.get(entry.canonical_slug)
+        if spec is None:
+            continue  # already reported by quarantine_consistent
+        published = getattr(spec, entry.field)
+        if published != entry.previous_value:
+            ledger_value_problems.append(
+                f"{entry.canonical_slug}.{entry.field} is published as "
+                f"{published!r} but the quarantine entry holds it at "
+                f"{entry.previous_value!r}"
+            )
+    for entry in snapshot.acceptance:
+        spec = spec_by_slug.get(entry.canonical_slug)
+        if spec is None:
+            continue  # already reported by acceptance_consistent
+        published = getattr(spec, entry.field)
+        if published != entry.candidate_value:
+            ledger_value_problems.append(
+                f"{entry.canonical_slug}.{entry.field} is published as "
+                f"{published!r} but the acceptance entry records the "
+                f"accepted value {entry.candidate_value!r}"
+            )
+    checks.append(
+        CheckResult(
+            "ledger_values_match",
+            not ledger_value_problems,
+            "published prices match the quarantine and acceptance ledgers"
+            if not ledger_value_problems
+            else "; ".join(ledger_value_problems),
+        )
+    )
+
     return VerificationReport(
         snapshot_id=snapshot.snapshot_id,
         as_of_date=snapshot.as_of_date,
@@ -578,6 +821,67 @@ def verify_snapshot(snapshot: DailySnapshot) -> VerificationReport:
         digest=snapshot_digest(snapshot),
         checks=tuple(checks),
     )
+
+
+def deployed_snapshot_id(payload: object) -> str | None:
+    """The snapshot id a published latest.json payload reports, or None.
+
+    Accepts the API envelope (``snapshot.snapshot_id``) and a bare
+    snapshot object (``snapshot_id``). Anything else — a missing key, a
+    non-string value, a non-object payload — yields None rather than an
+    error: this reads data published by an older or newer site build,
+    and a probe must not fail on a shape it does not recognize.
+    """
+    if not isinstance(payload, Mapping):
+        return None
+    block = payload.get("snapshot")
+    if isinstance(block, Mapping):
+        value = block.get("snapshot_id")
+        if isinstance(value, str) and value:
+            return value
+    value = payload.get("snapshot_id")
+    if isinstance(value, str) and value:
+        return value
+    return None
+
+
+def deploy_reconciliation(committed_snapshot_id: str, deployed: str | None) -> str:
+    """Classify the deployed site against the committed snapshot.
+
+    Returns "current" when the site serves the committed snapshot,
+    "stale" when it serves a different one (a Pages deploy is owed),
+    and "unknown" when the deployed id could not be determined. Only
+    "stale" calls for a dispatch: "unknown" must never trigger a deploy
+    on a guess, and "current" needs none.
+    """
+    if deployed is None:
+        return "unknown"
+    if deployed == committed_snapshot_id:
+        return "current"
+    return "stale"
+
+
+def fetch_deployed_snapshot_id(
+    url: str = DEFAULT_LATEST_URL,
+    *,
+    transport: Transport | None = None,
+    max_bytes: int = MAX_LATEST_BYTES,
+    timeout_s: float = DEFAULT_TIMEOUT_S,
+) -> str | None:
+    """Read the live site's latest.json and return its snapshot id.
+
+    Returns None on any fetch or parse failure. Reconciliation is a
+    probe hosted inside another run; a site that cannot be read is
+    "unknown", never a reason to fail the host run or to dispatch a
+    deploy on a guess.
+    """
+    fetch = transport if transport is not None else default_transport
+    try:
+        raw = fetch(url, max_bytes=max_bytes, timeout_s=timeout_s)
+        payload = _decode_json(raw, f"payload from {url}")
+    except (CostLedgerError, OSError, ValueError):
+        return None
+    return deployed_snapshot_id(payload)
 
 
 def _latest_timestamp(now: datetime) -> str:
@@ -751,9 +1055,13 @@ __all__ = [
     "default_gpu_options",
     "default_site_config",
     "default_transport",
+    "deploy_reconciliation",
+    "deployed_snapshot_id",
+    "fetch_deployed_snapshot_id",
     "find_model",
     "load_seed_snapshot",
     "load_snapshot_file",
+    "price_status",
     "seed_snapshot_path",
     "snapshot_digest",
     "sync_latest",
