@@ -267,46 +267,44 @@ jobs:
         if: steps.sync.outcome == 'success'
         env:
           GH_TOKEN: ${{ github.token }}
+          COMMITTED: ${{ steps.commit.outputs.committed }}
         run: |
           set -euo pipefail
           # The run's single deployment decision, made after the commit
-          # step and covering every case with one comparison: a fresh
-          # snapshot commit, a status-only commit (fresh sync date, same
-          # snapshot), and recovery of a deploy an earlier run failed to
-          # dispatch. The helper compares the committed snapshot id AND
-          # the complete committed sync status record against the live
-          # latest.json. Only a proven mismatch ("stale") dispatches;
-          # "current" needs nothing, and an unreadable or malformed
-          # live response is "unknown", which never dispatches on a
-          # guess and never fails the run. This step runs on every
-          # successful sync, even one that committed nothing, so a
-          # previously failed deploy is retried here instead of waiting
-          # for the next data change.
-          state=$(python scripts/deploy_reconcile.py --snapshot data/latest_snapshot.json --sync-status sync_status.json)
+          # step. The helper compares the committed snapshot id AND the
+          # complete committed sync status record against the live
+          # latest.json, and the commit step's outcome is an explicit
+          # input to its decision: a successful new commit (a fresh
+          # snapshot or a status-only commit) is itself sufficient
+          # evidence that a deploy is owed, so the helper dispatches
+          # unless the live state is demonstrably current — an
+          # unreadable or malformed live response ("unknown") does not
+          # suppress a deploy the commit already justifies. With no new
+          # commit, only a proven mismatch ("stale") dispatches, as a
+          # recovery for a deploy an earlier run failed to deliver;
+          # "unknown" and "current" do not. The helper runs the
+          # dispatch itself with the same bounded retry as before (2
+          # attempts, 10 s apart); if every attempt fails it exits 1,
+          # this step fails, and the Dead-Man's Switch counts the run.
+          # This step never runs after a failed sync, verification, or
+          # commit, so an unaccepted candidate is never published.
+          rc=0
+          state=$(python scripts/deploy_reconcile.py \
+            --snapshot data/latest_snapshot.json \
+            --sync-status sync_status.json \
+            --committed "${COMMITTED:-false}" \
+            --dispatch-command gh workflow run deploy_pages.yml --ref main) || rc=$?
           echo "deployment reconciliation state: $state"
           {
             echo "### Deployment reconciliation"
             echo ""
             echo "- state: $state"
+            echo "- committed this run: ${COMMITTED:-false}"
           } >> "$GITHUB_STEP_SUMMARY"
-          if [ "$state" != "stale" ]; then
-            echo "no deploy dispatch needed"
-            exit 0
+          if [ "$rc" -ne 0 ]; then
+            echo "deployment reconciliation failed: the helper exited $rc" >&2
+            exit "$rc"
           fi
-          # Two attempts: a transient dispatch failure must not leave a
-          # committed state undeployed. If both attempts fail the step
-          # fails and the Dead-Man's Switch counts the run; the next
-          # successful run reconciles again from the same comparison.
-          for attempt in 1 2; do
-            if gh workflow run deploy_pages.yml --ref main; then
-              echo "dispatched deploy_pages so the site matches the committed state"
-              exit 0
-            fi
-            echo "deploy dispatch attempt $attempt failed"
-            sleep 10
-          done
-          echo "deploy dispatch failed after 2 attempts" >&2
-          exit 1
 
       - name: Dead-Man's Switch
         if: always()

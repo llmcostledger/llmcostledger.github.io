@@ -17,9 +17,19 @@ States:
   snapshot, a missing status record, or a different record). A Pages
   deploy is owed.
 - "unknown": the live response could not be read or parsed, or the
-  pieces needed for the comparison are absent or malformed. Unknown is
-  never a reason to dispatch a deploy: a probe that cannot read the
-  site must not guess.
+  pieces needed for the comparison are absent or malformed. On its
+  own "unknown" is never a reason to dispatch: a probe that cannot
+  read the site must not guess that a recovery deploy is needed.
+
+The dispatch decision combines the state with whether this run made
+a successful new commit (the workflow passes the commit step's
+outcome in as --committed). A fresh commit — a new snapshot or a
+status-only update — is itself sufficient evidence that a deploy is
+owed, so it dispatches unless the live state is demonstrably
+"current"; an unreadable live site does not suppress a deploy the
+commit already justifies. Without a new commit, only a proven
+"stale" dispatches, as a recovery for a deploy an earlier run
+failed to deliver.
 
 Local input problems (the committed snapshot or status file exists but
 cannot be parsed) are different from a bad live response: they mean
@@ -35,7 +45,9 @@ from __future__ import annotations
 import argparse
 import http.client
 import json
+import subprocess
 import sys
+import time
 import urllib.request
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -49,9 +61,13 @@ CURRENT = "current"
 STALE = "stale"
 UNKNOWN = "unknown"
 
+DISPATCH_ATTEMPTS = 2
+DISPATCH_DELAY_S = 10.0
+
 _MALFORMED = object()
 
 Transport = Callable[[str, int, float], bytes]
+Dispatch = Callable[[], bool]
 
 
 class ReconcileError(Exception):
@@ -156,6 +172,57 @@ def decide(
     return CURRENT
 
 
+def should_dispatch(committed: bool, state: str) -> bool:
+    """Whether the deployment command must run for this decision.
+
+    A successful new commit is sufficient evidence on its own that a
+    deploy is owed, so anything short of a demonstrably current live
+    site dispatches — including "unknown", where the live site could
+    not be read at all. Without a new commit, only a proven mismatch
+    ("stale") dispatches a recovery deploy; "unknown" and "current"
+    do not.
+    """
+    if committed:
+        return state != CURRENT
+    return state == STALE
+
+
+def ensure_deployed(
+    state: str,
+    *,
+    committed: bool,
+    dispatch: Dispatch,
+    attempts: int = DISPATCH_ATTEMPTS,
+    delay_s: float = DISPATCH_DELAY_S,
+    sleep: Callable[[float], None] = time.sleep,
+) -> bool:
+    """Carry out the deployment decision with a bounded retry.
+
+    Returns True when the calling step may succeed: no dispatch was
+    owed, or one attempt succeeded. Returns False only when a dispatch
+    was owed and every attempt failed, so the caller can fail visibly
+    and the Dead-Man's Switch counts the run.
+    """
+    if not should_dispatch(committed, state):
+        return True
+    for attempt in range(attempts):
+        if dispatch():
+            return True
+        if attempt + 1 < attempts:
+            sleep(delay_s)
+    return False
+
+
+def _command_dispatch(argv: list[str]) -> Dispatch:
+    """A dispatch that runs a fixed command; success is exit code 0."""
+
+    def run() -> bool:
+        completed = subprocess.run(argv, check=False)
+        return completed.returncode == 0
+
+    return run
+
+
 def _urllib_transport(url: str, max_bytes: int, timeout_s: float) -> bytes:
     request = urllib.request.Request(
         url, headers={"User-Agent": "llmcostledger-deploy-reconcile"}
@@ -192,10 +259,17 @@ def fetch_payload(
         return None
 
 
-def main(argv: list[str] | None = None, *, transport: Transport | None = None) -> int:
+def main(
+    argv: list[str] | None = None,
+    *,
+    transport: Transport | None = None,
+    dispatch: Dispatch | None = None,
+    dispatch_delay_s: float = DISPATCH_DELAY_S,
+) -> int:
     parser = argparse.ArgumentParser(
         description="Compare the committed snapshot and sync status record "
-        "with the deployed site and print the reconciliation state."
+        "with the deployed site, print the reconciliation state, and run "
+        "the deployment command when the decision requires one."
     )
     parser.add_argument("--snapshot", required=True, help="committed snapshot JSON file")
     parser.add_argument(
@@ -205,7 +279,24 @@ def main(argv: list[str] | None = None, *, transport: Transport | None = None) -
     )
     parser.add_argument("--url", default=DEFAULT_URL, help="deployed latest.json URL")
     parser.add_argument("--json", action="store_true", help="print a JSON report")
+    parser.add_argument(
+        "--committed",
+        choices=("true", "false"),
+        default="false",
+        help="whether this run made a successful new commit (the "
+        "workflow passes its commit step's outcome); a fresh commit "
+        "owes a deploy unless the live state is demonstrably current",
+    )
+    parser.add_argument(
+        "--dispatch-command",
+        nargs=argparse.REMAINDER,
+        default=None,
+        help="the deployment command to run when a dispatch is owed; "
+        "must come last, everything after it is the command and its "
+        "arguments",
+    )
     args = parser.parse_args(argv)
+    committed = args.committed == "true"
 
     try:
         committed_id = load_committed_snapshot_id(Path(args.snapshot))
@@ -220,6 +311,7 @@ def main(argv: list[str] | None = None, *, transport: Transport | None = None) -
 
     payload = fetch_payload(args.url, transport=transport)
     state = decide(committed_id, committed_status, payload)
+    owed = should_dispatch(committed, state)
     deployed_id = extract_snapshot_id(payload) if payload is not None else None
     deployed_status = extract_sync_status(payload) if payload is not None else None
     if deployed_status is _MALFORMED:
@@ -229,6 +321,8 @@ def main(argv: list[str] | None = None, *, transport: Transport | None = None) -
             json.dumps(
                 {
                     "state": state,
+                    "committed": committed,
+                    "dispatch_owed": owed,
                     "committed_snapshot_id": committed_id,
                     "deployed_snapshot_id": deployed_id,
                     "committed_sync_status": committed_status,
@@ -245,6 +339,29 @@ def main(argv: list[str] | None = None, *, transport: Transport | None = None) -
             file=sys.stderr,
         )
         print(state)
+
+    run_dispatch = dispatch
+    if run_dispatch is None and args.dispatch_command:
+        run_dispatch = _command_dispatch(args.dispatch_command)
+    if run_dispatch is None:
+        if owed:
+            print(
+                "deploy reconcile: a deploy dispatch is owed but no "
+                "--dispatch-command was given; reporting only",
+                file=sys.stderr,
+            )
+        return 0
+    if not ensure_deployed(
+        state,
+        committed=committed,
+        dispatch=run_dispatch,
+        delay_s=dispatch_delay_s,
+    ):
+        print(
+            f"deploy reconcile: dispatch failed after {DISPATCH_ATTEMPTS} attempts",
+            file=sys.stderr,
+        )
+        return 1
     return 0
 
 
