@@ -499,8 +499,12 @@ def test_daily_sync_workflow_reconciles_and_retries_the_dispatch():
     workflow = (
         Path(__file__).resolve().parent.parent / ".github" / "workflows" / "daily_sync.yml"
     ).read_text(encoding="utf-8")
-    assert "Reconcile the deployed site" in workflow
-    assert "deploy-check" in workflow
+    # Since the freshness hotfix the workflow reconciles through one
+    # post-commit decision backed by scripts/deploy_reconcile.py; the
+    # pre-sync reconcile step and its deploy-check call are gone. The
+    # detailed structure is pinned in test_sync_freshness_hotfix.py.
+    assert "Ensure the deployed site matches the committed state" in workflow
+    assert "deploy_reconcile.py" in workflow
     assert "deploy dispatch attempt" in workflow
 
 
