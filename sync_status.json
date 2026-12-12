@@ -1,18 +1,20 @@
 {
-  "last_success_date": "2026-12-11",
-  "live_snapshot_id": "live-20261211T233438Z",
+  "last_success_date": "2026-12-12",
+  "live_snapshot_id": "live-20261212T221444Z",
   "outcome": "changed",
-  "quarantined_field_count": 44,
+  "quarantined_field_count": 47,
   "quarantined_models": [
     "dashscope/qwen-plus",
     "deepseek-v4-flash-0731",
     "deepseek-v4-pro-0813",
+    "deepseek-v4.1-flash",
     "gemma-3-27b-it",
     "gpt-4.1-mini:batch",
     "gpt-4.1:batch",
     "gpt-4o-mini:batch",
     "gpt-4o:batch",
     "gpt-oss-20b",
+    "moonshotai/kimi-k3",
     "nvidia/nemotron-3-ultra-550b-a55b",
     "nvidia/nemotron-3.5-lightning",
     "perplexity-orchestrator/perplexity/glm-5.3-flash",
@@ -24,8 +26,8 @@
     "qwen-ai-platform/qwen-plus-2025-07-14",
     "qwen3-235b-a22b-2507",
     "qwen3-next-80b-a3b-instruct",
-    "qwen3.8-27b",
     "qwen4-35b-a3b",
+    "qwen4-35b-a3b:tee",
     "qwencloud/qwen-plus",
     "~deepseek/deepseek-pro-latest"
   ]
