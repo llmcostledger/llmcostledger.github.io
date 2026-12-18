@@ -1,13 +1,13 @@
 {
-  "last_success_date": "2026-12-17",
-  "live_snapshot_id": "live-20261217T130905Z",
+  "last_success_date": "2026-12-18",
+  "live_snapshot_id": "live-20261218T124935Z",
   "outcome": "changed",
-  "quarantined_field_count": 86,
+  "quarantined_field_count": 89,
   "quarantined_models": [
+    "crusoe/openai/gpt-oss-120b",
     "dashscope/qwen-plus",
     "deepseek-v4-flash-0731",
     "deepseek-v4-pro-0813",
-    "deepseek-v4.1-flash-1017",
     "deepseek-v4.1-flash-1214",
     "deepseek-v4.1-flash-1214:batch",
     "empiriolabs/fugu-ultra-v1-0",
@@ -21,6 +21,7 @@
     "empiriolabs/qwen3-8-omni-flash",
     "empiriolabs/skylark-embedding-vision",
     "gemma-3-27b-it",
+    "gemma-4-26b-a4b-it",
     "gpt-4.1-mini:batch",
     "gpt-4.1:batch",
     "gpt-4o-mini:batch",
@@ -39,18 +40,18 @@
     "qwen-ai-platform/qwen-plus-2025-07-14",
     "qwen3-235b-a22b-2507",
     "qwen3.5-35b-a3b",
-    "qwen3.6-27b",
-    "qwen4-35b-a3b",
+    "qwen3.8-27b",
     "qwen4-35b-a3b:tee",
     "qwencloud/qwen-plus",
     "reflection/beam-1.0-501b-a23b",
     "sail/moonshotai/kimi-k3",
+    "thinkingmachines/inkling-2-mini",
     "thinkingmachines/inkling-2-small",
     "typesafe/jev-preview",
     "z-ai/glm-5.2",
+    "z-ai/glm-5.3-flash",
     "~deepseek/deepseek-flash-latest",
     "~deepseek/deepseek-pro-latest",
-    "~deepseek/deepseek-v4-flash-latest",
-    "~z-ai/glm-flash-latest"
+    "~deepseek/deepseek-v4-flash-latest"
   ]
 }
