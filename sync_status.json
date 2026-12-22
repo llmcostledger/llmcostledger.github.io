@@ -1,9 +1,10 @@
 {
-  "last_success_date": "2026-12-21",
-  "live_snapshot_id": "live-20261221T152725Z",
+  "last_success_date": "2026-12-22",
+  "live_snapshot_id": "live-20261222T140506Z",
   "outcome": "changed",
-  "quarantined_field_count": 92,
+  "quarantined_field_count": 93,
   "quarantined_models": [
+    "cognitivecomputations/dolphin-mistral-24b-venice-edition",
     "crusoe/openai/gpt-oss-120b",
     "dashscope/qwen-plus",
     "deepseek-v4-flash-0731",
@@ -21,11 +22,11 @@
     "empiriolabs/qwen3-8-omni-flash",
     "empiriolabs/skylark-embedding-vision",
     "gemma-3-27b-it",
+    "gemma-3-4b-it",
     "gpt-4.1-mini:batch",
     "gpt-4.1:batch",
     "gpt-4o-mini:batch",
     "gpt-4o:batch",
-    "gpt-oss-120b",
     "gpt-oss-20b",
     "inclusionai/ling-3.1-flash",
     "nvidia/nemotron-3-ultra-550b-a55b",
@@ -50,9 +51,9 @@
     "typesafe/jev-preview",
     "z-ai/glm-5",
     "z-ai/glm-5.2",
-    "z-ai/glm-5.3-flash",
     "~deepseek/deepseek-flash-latest",
     "~deepseek/deepseek-pro-latest",
-    "~deepseek/deepseek-v4-flash-latest"
+    "~deepseek/deepseek-v4-flash-latest",
+    "~z-ai/glm-flash-latest"
   ]
 }
