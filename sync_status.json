@@ -1,8 +1,8 @@
 {
-  "last_success_date": "2026-12-25",
-  "live_snapshot_id": "live-20261225T135051Z",
+  "last_success_date": "2026-12-26",
+  "live_snapshot_id": "live-20261226T130749Z",
   "outcome": "changed",
-  "quarantined_field_count": 131,
+  "quarantined_field_count": 133,
   "quarantined_models": [
     "cognitivecomputations/dolphin-mistral-24b-venice-edition",
     "coralbricks/deepseek-v4.1-flash",
@@ -13,6 +13,7 @@
     "deepseek-v4-flash-0731",
     "deepseek-v4-pro-0813",
     "deepseek-v4.1-flash",
+    "deepseek-v4.1-flash-1017",
     "deepseek-v4.1-flash-1017:tee",
     "deepseek-v4.1-flash-1214",
     "deepseek-v4.1-flash-1214:batch",
@@ -54,6 +55,7 @@
     "qwen-ai-platform/qwen-plus-2025-01-25",
     "qwen-ai-platform/qwen-plus-2025-04-28",
     "qwen-ai-platform/qwen-plus-2025-07-14",
+    "qwen3-30b-a3b-instruct-2507",
     "qwen3-next-80b-a3b-instruct",
     "qwen3.8-27b",
     "qwen3.8-27b:tee",
