@@ -35,13 +35,12 @@ The workflow is the only clock adapter: it stamps `as_of_date` and `snapshot_id`
 
 **Dead-man's switch.** After every run, including failed ones, the workflow asks the Actions API for the last 30 runs of `daily_sync.yml`. Three consecutive failures open an issue labelled `dead-mans-switch`; the next passing run closes it. The alert path needs no extra secret beyond the `issues: write` permission on the job.
 
-## Results and demo
+## What is live
 
-- The site, the PyPI package and the Hugging Face dataset `llmcostledger/llm-pricing-snapshot` were all live (HTTP 200) on 2026-12-10 (source: link status, SOURCE FILES).
-- `pyproject.toml` declares version 0.2.0, `requires-python = ">=3.11"` and `dependencies = []` (source: pyproject.toml).
-- Four workflows in `.github/workflows/`, none needing a personal access token, a PyPI password or a stored registry credential: `deploy_pages.yml`, `daily_sync.yml`, `publish_pypi.yml`, `sync_hf.yml` (source: README, GitHub Actions).
-- `sync_hf.yml` runs weekly (cron `43 7 * * 1`); the daily sync runs at cron `17 6 * * *` (source: README, GitHub Actions).
-- The built site ships `api/v1/latest.json`, `api/v1/changelog.json`, `api/models.json`, three SVG badges per model, `feed.xml`, `rss.xml` and `sitemap.xml` (source: README, Static site and JSON API).
+- Version 0.2.0 is on PyPI. It needs Python 3.11 or newer and has no runtime dependencies.
+- The site serves `api/v1/latest.json`, `api/v1/changelog.json`, `api/models.json`, `feed.xml`, `rss.xml`, `sitemap.xml` and three SVG badges per model.
+- The daily sync is scheduled for 06:17 UTC and the Hugging Face export for Mondays at 07:43 UTC. GitHub can start scheduled jobs hours late.
+- Five workflows in `.github/workflows/` run the project: `daily_sync.yml`, `deploy_pages.yml`, `sync_hf.yml`, `publish_pypi.yml` and `verify.yml`, which tests every pull request on Python 3.11 and 3.12. PyPI releases use trusted publishing, so no PyPI password is stored. The Hugging Face upload uses a token kept as a repository secret.
 
 To see it working, open `calculator/index.html?model=<slug>` on the live site: it computes cost, VRAM, KV cache and self-host break-even in the browser from the snapshot embedded in the page.
 
