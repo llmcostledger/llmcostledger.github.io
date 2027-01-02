@@ -1,6 +1,6 @@
 {
-  "last_success_date": "2027-01-01",
-  "live_snapshot_id": "live-20270101T145903Z",
+  "last_success_date": "2027-01-02",
+  "live_snapshot_id": "live-20270102T134558Z",
   "outcome": "changed",
   "quarantined_field_count": 131,
   "quarantined_models": [
@@ -48,7 +48,6 @@
     "inferenceapis/deepseek-v4.1-flash",
     "inferenceapis/gpt-oss-120b",
     "inferenceapis/openai/gpt-oss-120b",
-    "mistral-large-2512",
     "nvidia/nemotron-3-ultra-550b-a55b",
     "nvidia/nemotron-3.5-lightning",
     "qwen-ai-platform/glm-5.1",
@@ -59,7 +58,6 @@
     "qwen-ai-platform/qwen-plus-2025-07-14",
     "qwen3-235b-a22b-2507",
     "qwen3-30b-a3b-instruct-2507",
-    "qwen3-coder-30b-a3b-instruct",
     "qwen3-next-80b-a3b-instruct",
     "qwen3.5-27b",
     "qwen3.6-27b",
@@ -76,6 +74,7 @@
     "wandb/nvidia/nvidia-nemotron-3.5-lightning-30b-a3b",
     "wandb/qwen/qwen3.8-27b",
     "z-ai/glm-5",
+    "z-ai/glm-5.1",
     "z-ai/glm-5.3-flash",
     "~deepseek/deepseek-flash-latest",
     "~deepseek/deepseek-flash-latest:tee",
